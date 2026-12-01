@@ -126,16 +126,17 @@ fn read_track(path: &Path, id: String) -> Option<Track> {
         .or_else(|| positive(packet_secs).map(|seconds| packet_bytes as f64 * 8.0 / seconds))
         .map(|rate| rate.round() as u64)
         .filter(|rate| *rate > 0);
-    let (title, artist) = read_tags(format.as_mut(), track_id);
+    let tags = read_tags(format.as_mut(), track_id);
 
     Some(Track {
         id,
-        title: title.unwrap_or_else(|| {
+        title: tags.title.unwrap_or_else(|| {
             path.file_stem()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "Без названия".into())
         }),
-        artist,
+        artist: tags.artist,
+        album: tags.album,
         codec: codec.into(),
         sample_rate_hz,
         bitrate_bps,
@@ -180,10 +181,16 @@ fn positive(seconds: f64) -> Option<f64> {
     (seconds.is_finite() && seconds > 0.0).then_some(seconds)
 }
 
-fn read_tags(format: &mut dyn FormatReader, track_id: u32) -> (Option<String>, Option<String>) {
+#[derive(Default)]
+struct Tags {
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
+}
+
+fn read_tags(format: &mut dyn FormatReader, track_id: u32) -> Tags {
     let mut metadata = format.metadata();
-    let mut title = None;
-    let mut artist = None;
+    let mut result = Tags::default();
     while let Some(revision) = metadata.current() {
         let tags = revision
             .per_track
@@ -193,20 +200,25 @@ fn read_tags(format: &mut dyn FormatReader, track_id: u32) -> (Option<String>, O
             .chain(&revision.media.tags);
         for Tag { std, .. } in tags {
             match std {
-                Some(StandardTag::TrackTitle(value)) if title.is_none() => {
-                    title = trimmed(value.as_str());
+                Some(StandardTag::TrackTitle(value)) if result.title.is_none() => {
+                    result.title = trimmed(value.as_str());
                 }
-                Some(StandardTag::Artist(value)) if artist.is_none() => {
-                    artist = trimmed(value.as_str());
+                Some(StandardTag::Artist(value)) if result.artist.is_none() => {
+                    result.artist = trimmed(value.as_str());
+                }
+                Some(StandardTag::Album(value)) if result.album.is_none() => {
+                    result.album = trimmed(value.as_str());
                 }
                 _ => {}
             }
         }
-        if (title.is_some() && artist.is_some()) || metadata.pop().is_none() {
+        if (result.title.is_some() && result.artist.is_some() && result.album.is_some())
+            || metadata.pop().is_none()
+        {
             break;
         }
     }
-    (title, artist)
+    result
 }
 
 fn trimmed(value: &str) -> Option<String> {

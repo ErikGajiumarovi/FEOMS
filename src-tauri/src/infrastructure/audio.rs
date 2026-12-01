@@ -12,6 +12,7 @@ const EVENT_NONE: c_int = 0;
 const EVENT_SHUTDOWN: c_int = 1;
 const EVENT_END_FILE: c_int = 7;
 const EVENT_TICK: c_int = 14;
+const EVENT_SEEK: c_int = 20;
 const EVENT_PLAYBACK_RESTART: c_int = 21;
 const EVENT_QUEUE_OVERFLOW: c_int = 24;
 const END_EOF: c_int = 0;
@@ -215,10 +216,18 @@ unsafe impl Send for Mpv {}
 
 enum Event {
     None,
+    Seeking,
     Restart,
+    Eof,
     Stopped,
     Failed(String),
     Other,
+}
+
+enum Start {
+    Playing,
+    Eof,
+    Stopped,
 }
 
 impl Mpv {
@@ -255,6 +264,10 @@ impl Mpv {
             player.option(name, c"no", true)?;
         }
         player.option(c"audio-channels", c"auto", false)?;
+        // Keep EOF observable, with file properties still available, until the next poll.
+        player.option(c"keep-open", c"yes", false)?;
+        player.option(c"keep-open-pause", c"no", false)?;
+        player.option(c"gapless-audio", c"no", false)?;
         player.option(c"demuxer", c"lavf", false)?;
         // libmpv opens the selected file itself. Its demuxer needs no URL
         // protocols for secondary inputs, and should not follow references.
@@ -283,7 +296,7 @@ impl Mpv {
         )
     }
 
-    fn load(&mut self, path: &Path) -> Result<bool, String> {
+    fn load(&mut self, path: &Path) -> Result<Start, String> {
         #[cfg(unix)]
         let path_bytes = {
             use std::os::unix::ffi::OsStrExt;
@@ -312,12 +325,26 @@ impl Mpv {
                 return Err("libmpv не успел запустить воспроизведение.".into());
             }
             match self.event(remaining.as_secs_f64()) {
-                Event::Restart if self.has_audio_output() => return Ok(true),
-                Event::Stopped => return Ok(false),
+                Event::Restart if self.has_audio_output() => return Ok(Start::Playing),
+                Event::Eof => return Ok(Start::Eof),
+                Event::Stopped => return Ok(Start::Stopped),
                 Event::Failed(error) => return Err(error),
                 _ => {}
             }
         }
+    }
+
+    fn seek(&self, seconds: f64) -> Result<(), String> {
+        let target = CString::new(seconds.to_string()).expect("a number has no NUL bytes");
+        let args = [
+            c"seek".as_ptr(),
+            target.as_ptr(),
+            c"absolute+exact".as_ptr(),
+            ptr::null(),
+        ];
+        // SAFETY: The handle is valid and args is a null-terminated list of C strings.
+        let code = unsafe { (self.api.command)(self.handle.as_ptr(), args.as_ptr()) };
+        self.api.check(code, "Не удалось перемотать аудио")
     }
 
     fn event(&mut self, timeout: f64) -> Event {
@@ -325,6 +352,7 @@ impl Mpv {
         let event = unsafe { &*(self.api.wait_event)(self.handle.as_ptr(), timeout) };
         match event.id {
             EVENT_NONE => Event::None,
+            EVENT_SEEK => Event::Seeking,
             EVENT_PLAYBACK_RESTART => Event::Restart,
             EVENT_SHUTDOWN => {
                 Event::Failed("libmpv завершил работу во время воспроизведения.".into())
@@ -334,7 +362,8 @@ impl Mpv {
                 // SAFETY: An end-file event carries an mpv_event_end_file until the next poll.
                 let end = unsafe { &*event.data.cast::<MpvEndFile>() };
                 match end.reason {
-                    END_EOF | END_STOP => Event::Stopped,
+                    END_EOF => Event::Eof,
+                    END_STOP => Event::Stopped,
                     END_ERROR => Event::Failed(
                         self.api
                             .check(end.error, "Ошибка воспроизведения")
@@ -371,15 +400,22 @@ impl Mpv {
             .is_some_and(|rate| rate > 0)
     }
 
-    fn paused(&self) -> Option<bool> {
+    fn flag(&self, name: &CStr) -> Option<bool> {
         // SAFETY: MPV_FORMAT_FLAG writes a C int.
-        unsafe { self.property::<c_int>(c"pause", FORMAT_FLAG) }.map(|paused| paused != 0)
+        unsafe { self.property::<c_int>(name, FORMAT_FLAG) }.map(|value| value != 0)
     }
 
     fn seconds(&self, name: &CStr) -> Option<f64> {
         // SAFETY: MPV_FORMAT_DOUBLE writes an f64.
-        unsafe { self.property::<f64>(name, FORMAT_DOUBLE) }
-            .filter(|value| value.is_finite() && *value >= 0.0)
+        unsafe { self.property::<f64>(name, FORMAT_DOUBLE) }.filter(|value| value.is_finite())
+    }
+
+    fn position(&self) -> Option<f64> {
+        self.seconds(c"time-pos").map(|position| position.max(0.0))
+    }
+
+    fn duration(&self) -> Option<f64> {
+        self.seconds(c"duration").filter(|duration| *duration > 0.0)
     }
 
     fn set_paused(&mut self, paused: bool) -> Result<(), String> {
@@ -409,6 +445,8 @@ pub struct AudioEngine {
     api: Option<Arc<MpvApi>>,
     player: Option<Mpv>,
     playback: Playback,
+    duration: Option<f64>,
+    finished: Option<(String, f64)>,
 }
 
 impl AudioEngine {
@@ -416,30 +454,39 @@ impl AudioEngine {
         Self::default()
     }
 
-    fn start(&mut self, path: &Path) -> Result<Option<Mpv>, String> {
+    fn start(&mut self, path: &Path) -> Result<(Mpv, Start), String> {
         let local_path = local_media_path(path)
             .map_err(|error| format!("Не удалось открыть локальный аудиофайл: {error}"))?;
         if self.api.is_none() {
             self.api = Some(Arc::new(MpvApi::load()?));
         }
         let mut player = Mpv::new(self.api.as_ref().unwrap().clone())?;
-        Ok(player.load(&local_path)?.then_some(player))
+        let outcome = player.load(&local_path)?;
+        Ok((player, outcome))
     }
 
     fn fail(&mut self, error: String) -> String {
         self.player = None;
+        self.finished = None;
         self.playback.phase = Phase::Error;
         self.playback.error = Some(error.clone());
         error
+    }
+
+    fn finish(&mut self, position: f64) {
+        let id = self.playback.track_id.take();
+        self.player = None;
+        self.playback = Playback::default();
+        self.finished = id.map(|id| (id, position));
     }
 
     fn drain_events(&mut self) {
         while let Some(player) = &mut self.player {
             match player.event(0.0) {
                 Event::None => return,
+                Event::Eof => self.finish(self.duration.unwrap_or(self.playback.position_secs)),
                 Event::Stopped => {
-                    self.player = None;
-                    self.playback = Playback::default();
+                    let _ = self.stop();
                 }
                 Event::Failed(error) => {
                     self.fail(error);
@@ -449,8 +496,38 @@ impl AudioEngine {
         }
     }
 
-    fn set_paused(&mut self, paused: bool) -> Result<(), String> {
+    fn refresh(&mut self) {
         self.drain_events();
+        let Some(player) = &self.player else {
+            return;
+        };
+        let ended = player.flag(c"eof-reached") == Some(true);
+        let position = player.position();
+        self.duration = player.duration().or(self.duration);
+        if let Some(position) = position {
+            let position = self.duration.map_or(position, |end| position.min(end));
+            // The audio clock can briefly move backward while the device fills after a seek.
+            self.playback.position_secs = self.playback.position_secs.max(position);
+        }
+        if let Some(paused) = player.flag(c"pause") {
+            self.playback.phase = if paused {
+                Phase::Paused
+            } else {
+                Phase::Playing
+            };
+        }
+        self.drain_events();
+        if ended && self.player.is_some() {
+            self.finish(
+                position
+                    .or(self.duration)
+                    .unwrap_or(self.playback.position_secs),
+            );
+        }
+    }
+
+    fn set_paused(&mut self, paused: bool) -> Result<(), String> {
+        self.refresh();
         if let Some(player) = &mut self.player {
             player
                 .set_paused(paused)
@@ -466,12 +543,22 @@ impl Audio for AudioEngine {
         self.stop()?;
         self.playback.track_id = Some(id.into());
         match self.start(path) {
-            Ok(Some(player)) => {
+            Ok((player, Start::Playing)) => {
+                self.duration = player.duration();
                 self.player = Some(player);
                 self.playback.phase = Phase::Playing;
                 Ok(())
             }
-            Ok(None) => self.stop(),
+            Ok((player, Start::Eof)) => {
+                self.finish(
+                    player
+                        .position()
+                        .or_else(|| player.duration())
+                        .unwrap_or_default(),
+                );
+                Ok(())
+            }
+            Ok((_, Start::Stopped)) => self.stop(),
             Err(error) => Err(self.fail(error)),
         }
     }
@@ -487,27 +574,66 @@ impl Audio for AudioEngine {
     fn stop(&mut self) -> Result<(), String> {
         self.player = None;
         self.playback = Playback::default();
+        self.duration = None;
+        self.finished = None;
         Ok(())
     }
 
-    fn state(&mut self) -> Playback {
-        self.drain_events();
-        if let Some(player) = &self.player {
-            if let Some(paused) = player.paused() {
-                self.playback.phase = if paused {
-                    Phase::Paused
-                } else {
-                    Phase::Playing
-                };
+    fn seek(&mut self, seconds: f64) -> Result<(), String> {
+        if !seconds.is_finite() || seconds < 0.0 {
+            return Err("Недопустимая позиция перемотки.".into());
+        }
+        self.refresh();
+        let Some(player) = &mut self.player else {
+            return Err("Нет активного аудиофайла.".into());
+        };
+        if self.duration.is_some_and(|end| seconds >= end) {
+            return Err("Позиция перемотки за пределами аудиофайла.".into());
+        }
+        if player.flag(c"seekable") != Some(true) {
+            return Err("Перемотка этого аудиофайла не поддерживается.".into());
+        }
+        player.seek(seconds)?;
+
+        // mpv_command queues the seek. Wait for its restart before exposing a position.
+        let deadline = Instant::now() + START_TIMEOUT;
+        let mut seeking = false;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(self.fail("libmpv не успел завершить перемотку.".into()));
             }
-            if let Some(position) = player.seconds(c"time-pos") {
-                self.playback.position_secs = player
-                    .seconds(c"duration")
-                    .filter(|duration| *duration > 0.0)
-                    .map_or(position, |duration| position.min(duration));
+            match player.event(remaining.as_secs_f64()) {
+                Event::Seeking => seeking = true,
+                Event::Restart if seeking => {
+                    if let Some(position) = player.position() {
+                        self.playback.position_secs =
+                            self.duration.map_or(position, |end| position.min(end));
+                        return Ok(());
+                    }
+                    return Err(self.fail("Не удалось определить позицию после перемотки.".into()));
+                }
+                Event::Eof if !seeking => {
+                    self.finish(self.duration.unwrap_or(self.playback.position_secs));
+                    return Err("Воспроизведение завершилось до перемотки.".into());
+                }
+                Event::Eof | Event::Stopped => {
+                    let _ = self.stop();
+                    return Err("Воспроизведение завершилось во время перемотки.".into());
+                }
+                Event::Failed(error) => return Err(self.fail(error)),
+                _ => {}
             }
         }
-        self.drain_events();
+    }
+
+    fn state(&mut self) -> Playback {
+        self.refresh();
         self.playback.clone()
+    }
+
+    fn take_finished(&mut self) -> Option<(String, f64)> {
+        self.refresh();
+        self.finished.take()
     }
 }

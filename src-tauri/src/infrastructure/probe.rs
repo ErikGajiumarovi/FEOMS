@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 
 const PROBE_FIELDS: &str = concat!(
     "stream=codec_name,codec_type,sample_rate,bit_rate,bits_per_raw_sample,bits_per_sample,channels,duration:",
-    "stream_disposition=attached_pic:stream_tags=title,artist:format=duration,bit_rate:format_tags=title,artist"
+    "stream_disposition=attached_pic:stream_tags=title,artist,album:format=duration,bit_rate:format_tags=title,artist,album"
 );
 
 pub struct Probe {
@@ -237,22 +237,22 @@ impl ProbeOutput {
         let format_bitrate = (self.streams.len() == 1 && duration_secs.is_some())
             .then(|| read_integer(self.format.bit_rate.as_ref()))
             .flatten();
-        let title = tag(&self.format.tags, "title")
-            .or_else(|| tag(&stream.tags, "title"))
-            .map(str::to_owned)
+        let read_tag = |name: &str| {
+            tag(&self.format.tags, name)
+                .or_else(|| tag(&stream.tags, name))
+                .map(str::to_owned)
+        };
+        let title = read_tag("title")
             .or_else(|| {
                 path.file_stem()
                     .map(|stem| stem.to_string_lossy().into_owned())
             })
             .unwrap_or_else(|| id.clone());
-        let artist = tag(&self.format.tags, "artist")
-            .or_else(|| tag(&stream.tags, "artist"))
-            .map(str::to_owned);
-
         Some(Track {
             id,
             title,
-            artist,
+            artist: read_tag("artist"),
+            album: read_tag("album"),
             codec: codec.into(),
             sample_rate_hz: read_integer(stream.sample_rate.as_ref()),
             bitrate_bps: stream_bitrate.or(format_bitrate),
@@ -328,13 +328,14 @@ mod tests {
                  "bit_rate":"900000","bits_per_raw_sample":"24","bits_per_sample":32,
                  "duration":"120.5","tags":{"ARTIST":" Listener "}}
             ],
-            "format":{"bit_rate":"1100000","duration":"121","tags":{"TITLE":" Piece "}}
+            "format":{"bit_rate":"1100000","duration":"121","tags":{"TITLE":" Piece ","ALBUM":" Sessions "}}
         }"#,
         )
         .unwrap();
         assert_eq!(track.id, "relative/file.name");
         assert_eq!(track.title, "Piece");
         assert_eq!(track.artist.as_deref(), Some("Listener"));
+        assert_eq!(track.album.as_deref(), Some("Sessions"));
         assert_eq!(track.codec, "flac");
         assert_eq!(track.sample_rate_hz, Some(96_000));
         assert_eq!(track.channels, Some(2));

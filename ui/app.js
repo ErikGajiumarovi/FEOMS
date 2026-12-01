@@ -13,7 +13,6 @@ const ui = {
   driveUseFeoms: document.getElementById("drive-use-feoms"),
   driveBrowse: document.getElementById("drive-browse"),
   driveBrowseLabel: document.getElementById("drive-browse-label"),
-  driveSync: document.getElementById("drive-sync"),
   driveDisconnect: document.getElementById("drive-disconnect"),
   driveDialog: document.getElementById("drive-dialog"),
   driveDialogHeading: document.getElementById("drive-dialog-heading"),
@@ -35,11 +34,15 @@ const ui = {
   agentUrl: document.getElementById("agent-url"),
   agentToken: document.getElementById("agent-token"),
   folder: document.getElementById("folder"),
+  main: document.getElementById("main"),
+  navigation: document.querySelector(".navigation"),
   libraryHeading: document.getElementById("library-heading"),
+  search: document.getElementById("search"),
   libraryError: document.getElementById("library-error"),
   libraryEmpty: document.getElementById("library-empty"),
   emptyTitle: document.getElementById("empty-title"),
   emptyDetail: document.getElementById("empty-detail"),
+  emptySettings: document.getElementById("empty-settings"),
   trackCount: document.getElementById("track-count"),
   skippedCount: document.getElementById("skipped-count"),
   columns: document.getElementById("column-labels"),
@@ -48,16 +51,31 @@ const ui = {
   phase: document.getElementById("phase"),
   nowTitle: document.getElementById("now-title"),
   nowArtist: document.getElementById("now-artist"),
+  dockTitle: document.getElementById("dock-title"),
+  dockArtist: document.getElementById("dock-artist"),
   position: document.getElementById("position"),
   duration: document.getElementById("duration"),
   progress: document.getElementById("progress"),
-  progressPlaceholder: document.getElementById("progress-placeholder"),
+  seekFill: document.getElementById("seek-fill"),
   toggle: document.getElementById("toggle"),
   toggleIcon: document.getElementById("toggle-icon"),
-  toggleLabel: document.getElementById("toggle-label"),
+  previous: document.getElementById("previous"),
+  next: document.getElementById("next"),
   stop: document.getElementById("stop"),
   playbackError: document.getElementById("playback-error"),
+  sourceDetails: document.getElementById("source-details"),
   source: document.getElementById("source"),
+  historyTotals: document.getElementById("history-totals"),
+  historyTotal: document.getElementById("history-total"),
+  historySessions: document.getElementById("history-sessions"),
+  historyStatus: document.getElementById("history-status"),
+  historyMessage: document.getElementById("history-message"),
+  historyRetry: document.getElementById("history-retry"),
+  historyList: document.getElementById("history-list"),
+  historyPages: document.getElementById("history-pages"),
+  historyPage: document.getElementById("history-page"),
+  historyPrevious: document.getElementById("history-previous"),
+  historyNext: document.getElementById("history-next"),
   announcement: document.getElementById("announcement"),
   playbackAnnouncement: document.getElementById("playback-announcement"),
 };
@@ -66,8 +84,18 @@ const tauri = window.__TAURI__?.core;
 let mobilePlatform = null;
 const connected = typeof tauri?.invoke === "function";
 const nativeDriveDialog = typeof ui.driveDialog.showModal === "function" && typeof ui.driveDialog.close === "function";
+const narrowPlayer = window.matchMedia("(max-width: 45rem)");
 const number = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 3 });
 const plural = new Intl.PluralRules("ru-RU");
+const historyDate = new Intl.DateTimeFormat("ru-RU", {
+  day: "numeric", month: "short", hour: "2-digit", minute: "2-digit",
+});
+const historyPageSize = 20;
+const historyPollInterval = 5000;
+const views = new Map([...ui.navigation.querySelectorAll("[data-view]")].map((button) => [
+  button.dataset.view,
+  { button, panel: document.getElementById(button.getAttribute("aria-controls")) },
+]));
 const phaseLabels = {
   stopped: "Остановлено",
   playing: "Воспроизводится",
@@ -94,6 +122,15 @@ const driveErrors = {
 
 let library = null;
 let libraryRevision = null;
+let view = "library";
+let searchTerms = [];
+let visibleTracks = 0;
+let history = null;
+let historyOffset = 0;
+let historyRequest = 0;
+let historyPending = false;
+let historyCheckedAt = -Infinity;
+let historyError = "";
 let playback = null;
 let rows = new Map();
 let displayedTrack = null;
@@ -107,6 +144,7 @@ let libraryAction = null;
 let playbackPoll = null;
 let playbackPending = false;
 let playbackEpoch = 0;
+let scrub = null;
 let drive = null;
 let drivePoll = null;
 let driveStatusAt = -Infinity;
@@ -184,6 +222,145 @@ function bitrate(track) {
   return positive(track.bitrate_bps) ? `${number.format(Math.round(track.bitrate_bps / 1000))} кбит/с` : "";
 }
 
+function trackCredits(track) {
+  return [track?.artist, track?.album].filter(Boolean).join(" · ");
+}
+
+function searchText(value) {
+  return value.normalize("NFC").toLocaleLowerCase("ru-RU").replaceAll("ё", "е");
+}
+
+function updateSearch() {
+  searchTerms = searchText(ui.search.value).trim().split(/\s+/).filter(Boolean);
+  filterRows();
+  renderLibraryStatus();
+}
+
+function filterRows() {
+  visibleTracks = 0;
+  for (const row of rows.values()) {
+    row.item.hidden = !searchTerms.every((term) => row.searchText.includes(term));
+    if (!row.item.hidden) visibleTracks += 1;
+  }
+}
+
+function selectView(next) {
+  if (next === view || !views.has(next)) return;
+  if (view === "settings") hideAgentConnection();
+  if (view === "history") {
+    historyRequest += 1;
+    historyPending = false;
+  }
+  view = next;
+  for (const [name, { button, panel }] of views) {
+    panel.hidden = name !== view;
+    if (name === view) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+  }
+  ui.main.scrollTop = 0;
+  views.get(view).panel.querySelector("h1").focus({ preventScroll: true });
+  if (view === "history") pollHistory(true);
+}
+
+function listeningTotal(ms) {
+  const seconds = Math.floor(ms / 1000);
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor(seconds / 60) % 60;
+  if (hours) return `${number.format(hours)} ч ${minutes} мин`;
+  if (minutes) return `${minutes} мин ${seconds % 60} с`;
+  return `${seconds} с`;
+}
+
+function historyRow(entry) {
+  const item = element("li", "history-entry");
+  const track = element("div", "track-info");
+  track.append(element("span", "track-title", entry.track.title));
+  const credits = trackCredits(entry.track);
+  if (credits) track.append(element("span", "track-artist", credits));
+  const session = element("div", "history-session");
+  const date = new Date(entry.started_at * 1000);
+  if (Number.isFinite(date.getTime())) {
+    const started = element("time", "history-date", historyDate.format(date));
+    started.dateTime = date.toISOString();
+    started.title = date.toLocaleString("ru-RU");
+    session.append(started);
+  }
+  session.append(element("span", "history-duration", formatTime(entry.listened_ms / 1000)));
+  item.append(track, session);
+  return item;
+}
+
+function renderHistory() {
+  const page = history?.offset === historyOffset ? history : null;
+  const entries = page?.entries ?? [];
+  const total = history?.total_sessions ?? 0;
+  const status = historyError || (!page ? "Загружаем историю…" : total === 0 ? "Здесь появятся ваши прослушивания." : "");
+  optionalText(ui.historyMessage, status);
+  ui.historyStatus.hidden = !status;
+  ui.historyRetry.hidden = !historyError || !connected;
+  disabled(ui.historyRetry, historyPending);
+  ui.historyTotals.hidden = !history;
+  if (history) {
+    text(ui.historyTotal, listeningTotal(history.total_ms));
+    text(ui.historySessions, countLabel(total, {
+      one: "прослушивание", few: "прослушивания", many: "прослушиваний",
+    }));
+  }
+  ui.historyList.hidden = entries.length === 0;
+  const pages = Math.ceil(total / historyPageSize);
+  ui.historyPages.hidden = pages <= 1;
+  if (pages > 1) {
+    text(ui.historyPage, `${Math.floor(historyOffset / historyPageSize) + 1} / ${pages}`);
+    disabled(ui.historyPrevious, historyOffset === 0 || (historyPending && !page));
+    disabled(ui.historyNext, historyOffset + historyPageSize >= total || (historyPending && !page));
+  }
+}
+
+async function loadHistory(offset) {
+  const current = ++historyRequest;
+  const pageChanged = offset !== historyOffset;
+  historyOffset = offset;
+  historyCheckedAt = performance.now();
+  historyPending = true;
+  renderHistory();
+  try {
+    const result = await request("listening_history", { offset, limit: historyPageSize });
+    if (current !== historyRequest) return;
+    if (offset > 0 && offset >= result.total_sessions) {
+      const lastPage = Math.max(0, Math.ceil(result.total_sessions / historyPageSize) - 1);
+      loadHistory(lastPage * historyPageSize);
+      return;
+    }
+    historyError = "";
+    if (history?.offset !== offset || JSON.stringify(result.entries) !== JSON.stringify(history.entries)) {
+      ui.historyList.replaceChildren(...result.entries.map(historyRow));
+    }
+    history = { ...result, offset };
+  } catch (failure) {
+    if (current !== historyRequest) return;
+    historyError = errorMessage("Не удалось загрузить историю.", failure);
+  } finally {
+    if (current === historyRequest) {
+      historyPending = false;
+      renderHistory();
+      if (pageChanged && !historyError) {
+        ui.main.scrollTop = 0;
+        views.get("history").panel.querySelector("h1").focus({ preventScroll: true });
+      }
+    }
+  }
+}
+
+function pollHistory(force = false) {
+  if (view !== "history" || document.hidden) return;
+  if (!connected) {
+    historyError = "Откройте приложение FEOMS, чтобы просмотреть историю.";
+    renderHistory();
+  } else if (!historyPending && (force || performance.now() - historyCheckedAt >= historyPollInterval)) {
+    loadHistory(historyOffset);
+  }
+}
+
 function request(op, fields) {
   return tauri.invoke("execute", { command: { op, ...fields } });
 }
@@ -203,9 +380,11 @@ function selectedDriveFolder() {
 
 function renderControls() {
   const busy = localLibraryBusy();
-  const canPlay = playback?.track_id && !playbackReadError;
-  const hasActiveAudio = canPlay && (playback.phase === "playing" || playback.phase === "paused");
-  const canStop = canPlay && playback.phase !== "stopped";
+  const canControl = Boolean(connected && playback && !playbackReadError);
+  const hasActiveAudio = canControl && (playback.phase === "playing" || playback.phase === "paused");
+  const hasTracks = Boolean(library?.tracks.length);
+  const activeIndex = rows.get(playback?.track_id)?.index;
+  const canStop = canControl && playback.track_id && playback.phase !== "stopped";
   const desktop = (mobilePlatform ?? drive?.mobile) === false;
   const localFolder = desktop && !selectedDriveFolder() ? library?.folder : null;
   const sourcesBusy = sourceActionsBusy();
@@ -213,7 +392,9 @@ function renderControls() {
   ui.refresh.hidden = !localFolder;
   disabled(ui.choose, !desktop || sourcesBusy);
   disabled(ui.refresh, !localFolder || sourcesBusy);
-  disabled(ui.toggle, !canPlay || playbackPending || (busy && !hasActiveAudio));
+  disabled(ui.toggle, !canControl || playbackPending || (!hasActiveAudio && (!hasTracks || busy)));
+  disabled(ui.previous, !canControl || !(activeIndex > 0) || playbackPending || busy);
+  disabled(ui.next, !canControl || activeIndex === undefined || activeIndex + 1 >= library.tracks.length || playbackPending || busy);
   disabled(ui.stop, !canStop || playbackPending);
   const chooseLabels = { choose: "Выбор папки…", scan: "Сканирование…" };
   text(ui.chooseLabel, chooseLabels[libraryAction] ?? (localFolder ? "Сменить папку" : "Выбрать папку"));
@@ -230,15 +411,20 @@ function renderLibraryStatus() {
 
   text(ui.folder, folder || (count ? "На устройстве" : library ? "Коллекция не выбрана" : error ? "Медиатека недоступна" : "Загрузка медиатеки…"));
   ui.folder.title = folder;
-  optionalText(ui.trackCount, library ? trackCount(count) : "");
+  const countText = searchTerms.length ? `Найдено: ${number.format(visibleTracks)} из ${number.format(count)}` : trackCount(count);
+  optionalText(ui.trackCount, library ? countText : "");
   optionalText(ui.skippedCount, library?.skipped > 0 ? `Пропущено: ${number.format(library.skipped)}` : "");
   optionalText(ui.libraryError, error);
-  ui.libraryEmpty.hidden = count > 0;
-  ui.columns.hidden = count === 0;
-  ui.tracks.hidden = count === 0;
+  ui.libraryEmpty.hidden = visibleTracks > 0;
+  ui.columns.hidden = visibleTracks === 0;
+  ui.tracks.hidden = visibleTracks === 0;
+  ui.emptySettings.hidden = Boolean(count || !library || folder || error || libraryAction);
 
-  if (count > 0) return;
-  if (libraryAction === "drive_sync") {
+  if (visibleTracks > 0) return;
+  if (count > 0) {
+    text(ui.emptyTitle, "Ничего не найдено");
+    optionalText(ui.emptyDetail, "Попробуйте другое название, имя исполнителя или альбом.");
+  } else if (libraryAction === "drive_sync" || drive?.syncing) {
     text(ui.emptyTitle, "Скачиваем музыку");
     optionalText(ui.emptyDetail, "");
   } else if (libraryAction === "scan" || libraryAction === "refresh") {
@@ -364,13 +550,11 @@ function renderDrive() {
   ui.driveUpload.hidden = !desktop || !drive?.connected;
   ui.driveUseFeoms.hidden = !drive?.connected || onFeomsFolder;
   ui.driveBrowse.hidden = !drive?.connected;
-  ui.driveSync.hidden = !drive?.connected;
   ui.driveDisconnect.hidden = !drive?.connected && !needsReconnect;
   disabled(ui.driveConnect, !drive?.configured || (drive.connected && !needsReconnect) || !online() || busy);
   disabled(ui.driveUpload, !desktop || !driveAvailable() || busy);
   disabled(ui.driveUseFeoms, !driveAvailable() || onFeomsFolder || busy);
   disabled(ui.driveBrowse, !driveAvailable() || busy);
-  disabled(ui.driveSync, !driveAvailable() || busy);
   disabled(ui.driveDisconnect, (!drive?.connected && !needsReconnect) || busy);
   ui.driveBrowse.classList.toggle("button-primary", !selected && !desktop);
   ui.driveBrowse.classList.toggle("button-quiet", selected || desktop);
@@ -543,7 +727,7 @@ async function revealAgentConnection() {
   }
 }
 
-function makeRow(track) {
+function makeRow(track, index) {
   const item = element("li");
   const button = element("button", "track track-grid");
   button.type = "button";
@@ -556,11 +740,15 @@ function makeRow(track) {
 
   const info = element("span", "track-info");
   info.append(element("span", "track-title", track.title));
-  if (track.artist) info.append(element("span", "track-artist", track.artist));
+  const credits = trackCredits(track);
+  if (credits) info.append(element("span", "track-artist", credits));
 
   const format = element("span", "track-format");
   format.append(element("span", "track-codec", track.codec || "—"));
-  const details = [sampleRate(track), bitDepth(track)].filter(Boolean).join(" · ");
+  const details = [sampleRate(track), bitDepth(track)]
+    .filter(Boolean)
+    .map((value) => value.replace(" ", "\u00a0"))
+    .join(" · ");
   const rate = bitrate(track);
   if (details) format.append(element("span", "track-details", details));
   if (rate) format.append(element("span", "track-details", `${track.bitrate_estimated ? "≈ " : ""}${rate}`));
@@ -568,10 +756,10 @@ function makeRow(track) {
   const time = formatTime(track.duration_secs);
   button.append(marker, info, format, element("span", "track-time", time));
   const spokenRate = rate && `${track.bitrate_estimated ? "Около " : ""}${rate}`;
-  const label = [`Воспроизвести «${track.title}»`, track.artist, track.codec, details, spokenRate, time === "—" ? "" : time];
+  const label = [`Воспроизвести «${track.title}»`, track.artist, track.album, track.codec, details, spokenRate, time === "—" ? "" : time];
   button.setAttribute("aria-label", label.filter(Boolean).join(", "));
   item.append(button);
-  return { item, button, track };
+  return { item, button, track, index, searchText: searchText([track.title, track.artist, track.album].filter(Boolean).join(" ")) };
 }
 
 function setLibrary(nextLibrary) {
@@ -588,14 +776,16 @@ function setLibrary(nextLibrary) {
   const focusedId = ui.tracks.contains(document.activeElement) ? document.activeElement.dataset.trackId : undefined;
   const list = document.createDocumentFragment();
   rows = new Map();
-  for (const track of library.tracks) {
-    const row = makeRow(track);
+  for (const [index, track] of library.tracks.entries()) {
+    const row = makeRow(track, index);
     rows.set(track.id, row);
     list.append(row.item);
   }
+  filterRows();
   ui.tracks.replaceChildren(list);
   if (focusedId !== undefined) {
-    (rows.get(focusedId)?.button ?? ui.libraryHeading).focus();
+    const focusedRow = rows.get(focusedId);
+    (focusedRow && !focusedRow.item.hidden ? focusedRow.button : ui.libraryHeading).focus();
   }
 }
 
@@ -603,7 +793,7 @@ function renderSource(track) {
   if (track === displayedTrack) return;
   displayedTrack = track;
   ui.source.replaceChildren();
-  ui.source.hidden = !track;
+  ui.sourceDetails.hidden = !track;
   if (!track) return;
 
   const channels = positive(track.channels)
@@ -622,7 +812,51 @@ function renderSource(track) {
     field.append(element("dt", "", label), element("dd", "", value));
     ui.source.append(field);
   }
-  ui.source.hidden = !ui.source.childElementCount;
+  ui.sourceDetails.hidden = !ui.source.childElementCount;
+}
+
+function seekableTrack() {
+  if (playbackReadError || !["playing", "paused"].includes(playback?.phase)) return null;
+  const track = rows.get(playback.track_id)?.track;
+  return positive(track?.duration_secs) ? track : null;
+}
+
+function renderPosition(track) {
+  const duration = track?.duration_secs;
+  const seekable = seekableTrack();
+  const position = Number.isFinite(playback?.position_secs) ? Math.max(0, playback.position_secs) : 0;
+  const preview = seekable && scrub?.trackId === seekable.id ? scrub.position : position;
+  const value = positive(duration) ? Math.min(preview, duration) : 0;
+  const max = positive(duration) ? duration : 1;
+  ui.progress.disabled = !seekable;
+  disabled(ui.progress, !seekable || playbackPending);
+  if (Number(ui.progress.max) !== max) ui.progress.max = max;
+  if (ui.progress.valueAsNumber !== value) ui.progress.value = value;
+  ui.seekFill.max = max;
+  ui.seekFill.value = value;
+  const time = formatTime(positive(duration) ? value : position);
+  const end = formatTime(duration);
+  text(ui.position, time);
+  text(ui.duration, end);
+  ui.progress.setAttribute("aria-valuetext", `${time} из ${end}`);
+}
+
+function previewSeek() {
+  const track = seekableTrack();
+  if (track && !playbackPending && (!scrub || scrub.trackId === track.id)) {
+    scrub = { trackId: track.id, position: ui.progress.valueAsNumber };
+  }
+  renderPosition(rows.get(playback?.track_id)?.track);
+}
+
+function cancelSeek() {
+  if (!scrub) return;
+  scrub = null;
+  renderPosition(rows.get(playback?.track_id)?.track);
+}
+
+function cancelUncommittedSeek() {
+  if (!scrub?.committed) cancelSeek();
 }
 
 function renderPlayback() {
@@ -631,8 +865,6 @@ function renderPlayback() {
   const row = rows.get(playback?.track_id) ?? null;
   const track = row?.track ?? null;
   const title = track?.title ?? (playback?.track_id ? "Трек вне медиатеки" : "Выберите трек");
-  const position = Number.isFinite(playback?.position_secs) ? Math.max(0, playback.position_secs) : 0;
-  const duration = track?.duration_secs;
   const playing = phase === "playing";
 
   if (row !== currentRow) {
@@ -644,19 +876,17 @@ function renderPlayback() {
   ui.player.dataset.phase = phase;
   text(ui.phase, phaseLabel);
   text(ui.nowTitle, title);
-  optionalText(ui.nowArtist, track?.artist ?? "");
-  text(ui.position, formatTime(position));
-  text(ui.duration, formatTime(duration));
-  ui.progress.hidden = !positive(duration);
-  ui.progressPlaceholder.hidden = !ui.progress.hidden;
-  if (!ui.progress.hidden) {
-    ui.progress.max = duration;
-    ui.progress.value = Math.min(position, duration);
-    ui.progress.setAttribute("aria-valuetext", `${formatTime(position)} из ${formatTime(duration)}`);
-  }
+  optionalText(ui.nowArtist, trackCredits(track));
+  text(ui.dockTitle, title);
+  optionalText(ui.dockArtist, track?.artist ?? track?.album ?? "");
+  renderPosition(track);
 
   ui.toggleIcon.className = playing ? "icon icon-pause" : "icon icon-play";
-  text(ui.toggleLabel, playing ? "Пауза" : phase === "paused" ? "Продолжить" : "Играть");
+  const toggleLabel = playing ? "Пауза" : phase === "paused" ? "Продолжить" : "Играть";
+  if (ui.toggle.title !== toggleLabel) {
+    ui.toggle.setAttribute("aria-label", toggleLabel);
+    ui.toggle.title = toggleLabel;
+  }
   optionalText(ui.playbackError, playbackActionError || playbackReadError || playback?.error || "");
   text(ui.playbackAnnouncement, playback ? `${phaseLabel}${playback.track_id ? `. ${title}` : ""}` : "");
   renderSource(track);
@@ -731,6 +961,7 @@ function poll() {
   pollLibraryState();
   pollPlaybackState();
   pollDriveState();
+  pollHistory();
 }
 
 function renderAction() {
@@ -828,10 +1059,6 @@ ui.driveDisconnect.addEventListener("click", () => {
   if (ui.driveDisconnect.getAttribute("aria-disabled") === "false") runDriveAction("drive_disconnect");
 });
 
-ui.driveSync.addEventListener("click", () => {
-  if (ui.driveSync.getAttribute("aria-disabled") === "false") runDriveAction("drive_sync", { folder: null });
-});
-
 ui.driveUseFeoms.addEventListener("click", () => {
   if (ui.driveUseFeoms.getAttribute("aria-disabled") === "false") runDriveAction("drive_ensure_folder");
 });
@@ -910,6 +1137,26 @@ ui.agentOptions.addEventListener("toggle", () => {
   if (!ui.agentOptions.open) hideAgentConnection();
 });
 
+ui.navigation.addEventListener("click", (event) => {
+  const button = event.target.closest("[data-view]");
+  if (button) selectView(button.dataset.view);
+});
+ui.emptySettings.addEventListener("click", () => selectView("settings"));
+ui.search.addEventListener("input", updateSearch);
+
+ui.sourceDetails.open = !narrowPlayer.matches;
+narrowPlayer.addEventListener("change", (event) => {
+  ui.sourceDetails.open = !event.matches;
+});
+
+ui.historyRetry.addEventListener("click", () => pollHistory(true));
+ui.historyPrevious.addEventListener("click", () => {
+  if (ui.historyPrevious.getAttribute("aria-disabled") === "false") loadHistory(historyOffset - historyPageSize);
+});
+ui.historyNext.addEventListener("click", () => {
+  if (ui.historyNext.getAttribute("aria-disabled") === "false") loadHistory(historyOffset + historyPageSize);
+});
+
 ui.tracks.addEventListener("click", (event) => {
   const button = event.target.closest("button[data-track-id]");
   if (button?.getAttribute("aria-disabled") === "false") playCommand("play", { id: button.dataset.trackId });
@@ -919,18 +1166,48 @@ ui.toggle.addEventListener("click", () => {
   if (ui.toggle.getAttribute("aria-disabled") !== "false") return;
   if (playback.phase === "playing") playCommand("pause");
   else if (playback.phase === "paused") playCommand("resume");
-  else playCommand("play", { id: playback.track_id });
+  else {
+    const id = rows.has(playback.track_id) ? playback.track_id : library.tracks[0]?.id;
+    if (id) playCommand("play", { id });
+  }
 });
 
-ui.stop.addEventListener("click", () => {
-  if (ui.stop.getAttribute("aria-disabled") === "false") playCommand("stop");
+for (const op of ["previous", "next", "stop"]) {
+  ui[op].addEventListener("click", () => {
+    if (ui[op].getAttribute("aria-disabled") === "false") playCommand(op);
+  });
+}
+
+ui.progress.addEventListener("pointerdown", (event) => {
+  if (ui.progress.getAttribute("aria-disabled") !== "false") {
+    event.preventDefault();
+    return;
+  }
+  previewSeek();
 });
+ui.progress.addEventListener("input", previewSeek);
+ui.progress.addEventListener("change", () => {
+  const track = seekableTrack();
+  if (!track || scrub?.trackId !== track.id || playbackPending) {
+    if (!scrub?.committed) cancelSeek();
+    return;
+  }
+  const position = scrub.position;
+  scrub.committed = true;
+  playCommand("seek", { position_secs: position }).finally(cancelSeek);
+});
+window.addEventListener("pointerup", () => {
+  if (scrub && !scrub.committed) requestAnimationFrame(cancelUncommittedSeek);
+});
+ui.progress.addEventListener("pointercancel", cancelUncommittedSeek);
+ui.progress.addEventListener("blur", cancelUncommittedSeek);
 
 if (connected) {
   request("is_mobile").then((value) => {
     mobilePlatform = value;
     renderControls();
     renderLibraryStatus();
+    renderDrive();
   }).catch(() => {});
   ui.agentOptions.hidden = false;
   renderControls();
@@ -940,7 +1217,7 @@ if (connected) {
   window.addEventListener("focus", poll);
   window.addEventListener("online", () => {
     renderDrive();
-    pollDriveState();
+    request("drive_check").catch(() => {}).finally(() => pollDriveState(true));
   });
   window.addEventListener("offline", renderDrive);
   window.addEventListener("pagehide", hideAgentConnection);

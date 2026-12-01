@@ -6,6 +6,8 @@ pub struct Track {
     pub id: String,
     pub title: String,
     pub artist: Option<String>,
+    #[serde(default)]
+    pub album: Option<String>,
     pub codec: String,
     pub sample_rate_hz: Option<u32>,
     pub bitrate_bps: Option<u64>,

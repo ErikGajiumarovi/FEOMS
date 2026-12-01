@@ -3,8 +3,8 @@ mod domain;
 mod infrastructure;
 mod presentation;
 
-use application::{BackgroundSync, Service};
-use infrastructure::{audio::AudioEngine, collection::LocalCollection};
+use application::{playback::PlaybackMonitor, BackgroundSync, Service};
+use infrastructure::{audio::AudioEngine, database::DeviceDatabase};
 use presentation::{agent, desktop};
 use std::{
     sync::{Arc, Mutex},
@@ -48,18 +48,24 @@ pub fn run() {
                 )),
                 auth,
             };
+            let database = DeviceDatabase::open(&dir).map_err(std::io::Error::other)?;
             let service = Arc::new(
-                Service::new(
-                    Box::new(LocalCollection(dir.join("library.json"))),
+                Service::with_history(
+                    Box::new(database.clone()),
                     Box::new(AudioEngine::new()),
                     Some(drive),
+                    Arc::new(database),
                 )
                 .map_err(std::io::Error::other)?,
             );
+            let playback = service
+                .start_playback_monitor()
+                .map_err(std::io::Error::other)?;
             let background =
-                service.start_background_sync(INITIAL_SYNC_DELAY, BACKGROUND_SYNC_INTERVAL);
+                service.start_background_sync(INITIAL_SYNC_DELAY, BACKGROUND_SYNC_INTERVAL)?;
             let server = agent::start(service.clone(), &dir).map_err(std::io::Error::other)?;
             app.manage(service);
+            app.manage(Mutex::new(Some(playback)));
             app.manage(Mutex::new(Some(background)));
             app.manage(Mutex::new(Some(server)));
             Ok(())
@@ -93,6 +99,13 @@ pub fn run() {
                 if let Some(server) = app.try_state::<Mutex<Option<agent::AgentServer>>>() {
                     if let Ok(mut handle) = server.lock() {
                         handle.take();
+                    }
+                }
+                if let Some(monitor) = app.try_state::<Mutex<Option<PlaybackMonitor>>>() {
+                    if let Ok(mut handle) = monitor.lock() {
+                        if let Some(mut worker) = handle.take() {
+                            worker.shutdown();
+                        }
                     }
                 }
             }

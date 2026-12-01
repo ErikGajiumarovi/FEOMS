@@ -1,8 +1,12 @@
 pub mod drive;
+pub mod listening;
+pub mod playback;
 pub mod ports;
 
 use crate::domain::{DriveFolder, Library, Phase, Playback};
 use drive::{AuthStatus, Drive, DriveItem, DriveStatus, SyncMode, SyncResult, UploadReport};
+use listening::{ListeningHistory, ListeningStore};
+use playback::Transport;
 use ports::{Audio, Collection};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -20,26 +24,47 @@ use std::{
 pub enum Command {
     IsMobile,
     DriveStatus,
+    DriveCheck,
     DriveConnect,
     DriveDisconnect,
-    DriveFolders { parent: String },
+    DriveFolders {
+        parent: String,
+    },
     DriveEnsureFolder,
-    DriveUpload { paths: Vec<PathBuf> },
-    DriveSync { folder: Option<String> },
+    DriveUpload {
+        paths: Vec<PathBuf>,
+    },
+    DriveSync {
+        folder: Option<String>,
+    },
     Library,
     Revision,
-    SetFolder { path: PathBuf },
+    SetFolder {
+        path: PathBuf,
+    },
     Refresh,
     State,
-    Play { id: String },
+    Play {
+        id: String,
+    },
     Pause,
     Resume,
     Stop,
+    Next,
+    Previous,
+    Seek {
+        position_secs: f64,
+    },
+    ListeningHistory {
+        offset: Option<u32>,
+        limit: Option<u32>,
+    },
 }
 
 #[derive(Serialize)]
 #[serde(untagged)]
 pub enum Reply {
+    Scheduled(bool),
     IsMobile(bool),
     DriveStatus(DriveStatus),
     AuthStatus(AuthStatus),
@@ -49,6 +74,7 @@ pub enum Reply {
     Library(Arc<Library>),
     Revision(u64),
     Playback(Playback),
+    ListeningHistory(ListeningHistory),
 }
 
 struct Session {
@@ -56,6 +82,7 @@ struct Session {
     audio: Box<dyn Audio>,
     /// Root directory currently opened by `audio`, kept from pruning while active.
     playing_root: Option<PathBuf>,
+    transport: Transport,
     revision: u64,
 }
 
@@ -149,6 +176,7 @@ impl Drop for TelemetryGuard<'_> {
 
 pub struct Service {
     collection: Box<dyn Collection>,
+    history: Arc<dyn ListeningStore>,
     session: Mutex<Session>,
     scan_lock: Mutex<()>,
     drive: Option<Drive>,
@@ -185,18 +213,35 @@ fn active_source_of(library: &Library) -> ActiveSource {
 }
 
 impl Service {
+    #[cfg(test)]
     pub fn new(
         collection: Box<dyn Collection>,
         audio: Box<dyn Audio>,
         drive: Option<Drive>,
     ) -> Result<Self, String> {
+        Self::with_history(
+            collection,
+            audio,
+            drive,
+            Arc::new(playback::NoListeningStore),
+        )
+    }
+
+    pub fn with_history(
+        collection: Box<dyn Collection>,
+        audio: Box<dyn Audio>,
+        drive: Option<Drive>,
+        history: Arc<dyn ListeningStore>,
+    ) -> Result<Self, String> {
         let library = Arc::new(collection.load()?);
         Ok(Self {
             collection,
+            history,
             session: Mutex::new(Session {
                 library,
                 audio,
                 playing_root: None,
+                transport: Transport::default(),
                 revision: 0,
             }),
             scan_lock: Mutex::new(()),
@@ -212,14 +257,15 @@ impl Service {
         self: &Arc<Self>,
         initial_delay: Duration,
         interval: Duration,
-    ) -> BackgroundSync {
-        let service = Arc::clone(self);
+    ) -> std::io::Result<BackgroundSync> {
         let worker_service = Arc::clone(self);
         let worker = thread::Builder::new()
             .name("feoms-drive-sync".into())
-            .spawn(move || worker_service.background_loop(initial_delay, interval))
-            .ok();
-        BackgroundSync { service, worker }
+            .spawn(move || worker_service.background_loop(initial_delay, interval))?;
+        Ok(BackgroundSync {
+            service: Arc::clone(self),
+            worker: Some(worker),
+        })
     }
 
     pub fn nudge_background_sync(&self) {
@@ -281,22 +327,28 @@ impl Service {
         let Ok(drive) = self.drive() else {
             return;
         };
+        // Preserve a wake-up received during consent or a foreground transfer.
+        // Only this worker waits; UI and agent commands retain their try-lock behavior.
+        let Ok(_action) = self.drive_action.lock() else {
+            return;
+        };
+        if self.cancel.load(Ordering::Acquire) {
+            return;
+        }
         let Ok(auth) = drive.auth.status() else {
             return;
         };
         if !auth.connected || auth.needs_reconnect {
             return;
         }
-        let Ok(_action) = self.drive_action.try_lock() else {
-            return;
-        };
         let source = match lock(&self.session) {
             Ok(session) => active_source_of(&session.library),
             Err(_) => return,
         };
-        // Never silently replace an explicitly selected desktop local folder.
+        // While a local folder is selected, reconcile the dedicated Drive cache
+        // without publishing it over the active library.
         let target_folder = match source {
-            ActiveSource::Local(_) => return,
+            ActiveSource::Local(_) => None,
             ActiveSource::Drive { folder_id, root } => {
                 match drive.remote.account_matches(&root) {
                     Ok(true) => Some(folder_id),
@@ -323,7 +375,7 @@ impl Service {
             },
         };
         if let Err(err) =
-            self.sync_drive_locked(folder_id, SyncMode::Background, false, account_switched)
+            self.sync_drive_locked(folder_id, SyncMode::Background, None, account_switched)
         {
             self.record_sync_error(err);
         }
@@ -332,6 +384,10 @@ impl Service {
     pub fn execute(&self, command: Command) -> Result<Reply, String> {
         match command {
             Command::IsMobile => Ok(Reply::IsMobile(cfg!(mobile))),
+            Command::DriveCheck => {
+                self.nudge_background_sync();
+                Ok(Reply::Scheduled(true))
+            }
             Command::DriveStatus => {
                 let drive = self.drive()?;
                 let auth = drive.auth.status()?;
@@ -352,14 +408,14 @@ impl Service {
                 }))
             }
             Command::DriveConnect | Command::DriveDisconnect => {
-                let _action = self.begin_drive_action()?;
-                let _guard = TelemetryGuard::enter(&self.telemetry, true, false);
+                let action = self.begin_drive_action()?;
+                let guard = TelemetryGuard::enter(&self.telemetry, true, false);
                 let auth = &self.drive()?.auth;
-                let state = if matches!(command, Command::DriveConnect) {
+                let connecting = matches!(command, Command::DriveConnect);
+                let state = if connecting {
                     let status = auth.connect()?;
                     if status.connected {
                         self.clear_sync_error();
-                        self.nudge_background_sync();
                     }
                     status
                 } else {
@@ -368,6 +424,11 @@ impl Service {
                     self.clear_sync_error();
                     status
                 };
+                drop(guard);
+                drop(action);
+                if connecting && state.connected {
+                    self.nudge_background_sync();
+                }
                 Ok(Reply::AuthStatus(state))
             }
             Command::DriveFolders { parent } => {
@@ -378,10 +439,9 @@ impl Service {
             Command::DriveEnsureFolder => {
                 let _action = self.begin_drive_action()?;
                 let _guard = TelemetryGuard::enter(&self.telemetry, true, true);
+                let previous = active_source_of(&lock(&self.session)?.library);
                 let item = self.drive()?.remote.ensure_writable_folder()?;
-                // Allow switching to the dedicated FEOMS folder when Unset or on another Drive folder,
-                // while never overwriting a desktop local folder selected concurrently in flight.
-                let _ = self.sync_drive_locked(item.id.clone(), SyncMode::Full, false, true)?;
+                self.sync_drive_locked(item.id.clone(), SyncMode::Full, Some(&previous), true)?;
                 Ok(Reply::Folder(item))
             }
             Command::DriveUpload { paths } => {
@@ -402,7 +462,7 @@ impl Service {
                         match self.sync_drive_locked(
                             report.folder_id.clone(),
                             SyncMode::Full,
-                            false,
+                            None,
                             false,
                         ) {
                             Ok((_, published)) => {
@@ -452,21 +512,19 @@ impl Service {
             Command::DriveSync { folder } => {
                 let _action = self.begin_drive_action()?;
                 let _guard = TelemetryGuard::enter(&self.telemetry, true, true);
+                let previous = active_source_of(&lock(&self.session)?.library);
                 let target = match folder {
                     Some(id) => id,
-                    None => {
-                        let source = active_source_of(&lock(&self.session)?.library);
-                        match source {
-                            ActiveSource::Drive { folder_id, root }
-                                if self.drive()?.remote.account_matches(&root)? =>
-                            {
-                                folder_id
-                            }
-                            _ => self.drive()?.remote.ensure_writable_folder()?.id,
+                    None => match &previous {
+                        ActiveSource::Drive { folder_id, root }
+                            if self.drive()?.remote.account_matches(root)? =>
+                        {
+                            folder_id.clone()
                         }
-                    }
+                        _ => self.drive()?.remote.ensure_writable_folder()?.id,
+                    },
                 };
-                self.sync_drive_locked(target, SyncMode::Full, true, true)
+                self.sync_drive_locked(target, SyncMode::Full, Some(&previous), true)
                     .map(|(reply, _)| reply)
             }
             Command::SetFolder { .. } if cfg!(mobile) => {
@@ -476,41 +534,19 @@ impl Service {
             Command::Refresh => self.reindex(None),
             Command::Library => Ok(Reply::Library(Arc::clone(&lock(&self.session)?.library))),
             Command::Revision => Ok(Reply::Revision(lock(&self.session)?.revision)),
-            Command::State => Ok(Reply::Playback(lock(&self.session)?.audio.state())),
-            Command::Play { id } => {
-                let mut session = lock(&self.session)?;
-                let library = &session.library;
-                if !library.tracks.iter().any(|track| track.id == id) {
-                    return Err("Трек отсутствует в выбранной медиатеке.".into());
-                }
-                let folder = library
-                    .folder
-                    .as_ref()
-                    .ok_or("Выберите папку с музыкой.")?
-                    .clone();
-                let path = self.collection.resolve(&folder, &id)?;
-                session.audio.play(&id, &path)?;
-                session.playing_root = Some(folder);
-                Ok(Reply::Playback(session.audio.state()))
-            }
-            Command::Pause => self.control(|audio| audio.pause()),
-            Command::Resume => self.control(|audio| audio.resume()),
-            Command::Stop => {
-                let mut session = lock(&self.session)?;
-                session.audio.stop()?;
-                session.playing_root = None;
-                Ok(Reply::Playback(session.audio.state()))
-            }
+            Command::ListeningHistory { offset, limit } => self
+                .history
+                .history(offset.unwrap_or(0), limit.unwrap_or(50).clamp(1, 200))
+                .map(Reply::ListeningHistory),
+            Command::State
+            | Command::Play { .. }
+            | Command::Pause
+            | Command::Resume
+            | Command::Stop
+            | Command::Next
+            | Command::Previous
+            | Command::Seek { .. } => self.playback_command(command),
         }
-    }
-
-    fn control(
-        &self,
-        action: impl FnOnce(&mut dyn Audio) -> Result<(), String>,
-    ) -> Result<Reply, String> {
-        let mut session = lock(&self.session)?;
-        action(session.audio.as_mut())?;
-        Ok(Reply::Playback(session.audio.state()))
     }
 
     fn drive(&self) -> Result<&Drive, String> {
@@ -565,7 +601,7 @@ impl Service {
         &self,
         folder: String,
         mode: SyncMode,
-        allow_replace_local: bool,
+        explicitly_selected_from: Option<&ActiveSource>,
         allow_switch_drive_folder: bool,
     ) -> Result<(Reply, bool), String> {
         let initial_source = active_source_of(&lock(&self.session)?.library);
@@ -586,7 +622,7 @@ impl Service {
             ActiveSource::Drive { folder_id, .. } => {
                 *folder_id == snapshot.folder_id || allow_switch_drive_folder
             }
-            ActiveSource::Local(_) => allow_replace_local,
+            ActiveSource::Local(_) => explicitly_selected_from == Some(&current_source),
         };
         if !compatible {
             // User switched sources while this sync was in flight; commit the Drive cache
@@ -597,6 +633,7 @@ impl Service {
                 &keep,
                 snapshot.commit_cursor.as_deref(),
             )?;
+            self.record_sync_success();
             return Ok((
                 Reply::Library(Arc::clone(&lock(&self.session)?.library)),
                 false,
@@ -612,11 +649,11 @@ impl Service {
             )
         {
             let keep = self.active_playing_roots();
-            let _ = self.drive()?.remote.published(
+            self.drive()?.remote.published(
                 &snapshot.root,
                 &keep,
                 snapshot.commit_cursor.as_deref(),
-            );
+            )?;
             self.record_sync_success();
             return Ok((
                 Reply::Library(Arc::clone(&lock(&self.session)?.library)),
@@ -634,11 +671,9 @@ impl Service {
         });
         let reply = self.publish(library)?;
         let keep = self.active_playing_roots();
-        let _ = self.drive()?.remote.published(
-            &snapshot.root,
-            &keep,
-            snapshot.commit_cursor.as_deref(),
-        );
+        self.drive()?
+            .remote
+            .published(&snapshot.root, &keep, snapshot.commit_cursor.as_deref())?;
         self.record_sync_success();
         Ok((reply, true))
     }
@@ -670,14 +705,17 @@ impl Service {
         self.collection.save(&library)?;
 
         let mut session = lock(&self.session)?;
-        let playback = session.audio.state();
-        if let Some(current) = playback.track_id.as_deref() {
+        let (playback, finished) = session.sample_playback(false);
+        let current = finished.as_deref().or(playback.track_id.as_deref());
+        let mut keep_playback = true;
+        if let Some(current) = current {
             let before = session.library.tracks.iter().find(|t| t.id == current);
             let after = library.tracks.iter().find(|t| t.id == current);
             let same_content = match (before, after) {
                 (Some(old_track), Some(new_track)) if old_track == new_track => {
                     if session.library.folder == library.folder {
-                        true
+                        session.library.drive.as_ref().map(|drive| &drive.id)
+                            == library.drive.as_ref().map(|drive| &drive.id)
                     } else if let (
                         Some(old_drive),
                         Some(new_drive),
@@ -704,14 +742,19 @@ impl Service {
                 _ => false,
             };
             if !same_content {
+                keep_playback = false;
                 // The new index is already persisted on disk; keep the in-memory session
                 // consistent with disk even if stopping the audio backend reports an error.
-                let _ = session.audio.stop();
-                session.playing_root = None;
+                let _ = session.stop_playback();
+                session.finish_listening();
             }
         }
         session.library = Arc::new(library);
         session.revision += 1;
+        if keep_playback {
+            self.advance_after_finish(&mut session, playback, finished);
+        }
+        self.checkpoint_playback(&mut session, Instant::now(), true);
         Ok(Reply::Library(Arc::clone(&session.library)))
     }
 }
@@ -921,6 +964,7 @@ mod tests {
             id: id.into(),
             title: title.into(),
             artist: None,
+            album: None,
             codec: "flac".into(),
             sample_rate_hz: Some(96000),
             bitrate_bps: Some(1_000_000),
@@ -929,6 +973,71 @@ mod tests {
             channels: Some(2),
             duration_secs: Some(120.0),
         }
+    }
+
+    #[test]
+    fn online_wake_survives_a_foreground_drive_action() {
+        let root = PathBuf::from("/tmp/feoms-reconnected");
+        let snapshot = SyncResult {
+            root: root.clone(),
+            folder_id: "feoms-id".into(),
+            folder_name: "FEOMS".into(),
+            downloaded: 1,
+            reused: 0,
+            removed: 0,
+            changed: true,
+            commit_cursor: None,
+        };
+        let service = Arc::new(
+            Service::new(
+                Box::new(FakeCollection {
+                    initial: Library::default(),
+                    scans: Arc::default(),
+                    fail_save: Arc::default(),
+                    tracks_by_root: Arc::new(Mutex::new(HashMap::from([(
+                        root,
+                        vec![track("t", "Song")],
+                    )]))),
+                }),
+                Box::new(FakeAudio::default()),
+                Some(Drive {
+                    auth: Arc::new(FakeAuth(AuthStatus {
+                        configured: true,
+                        connected: true,
+                        needs_reconnect: false,
+                    })),
+                    remote: Box::new(FakeRemote::new(
+                        Arc::new(Mutex::new(Some(snapshot))),
+                        Arc::default(),
+                        Arc::default(),
+                        Arc::default(),
+                    )),
+                }),
+            )
+            .unwrap(),
+        );
+        let action = service.begin_drive_action().unwrap();
+        let interval = Duration::from_secs(600);
+        let mut worker = service.start_background_sync(interval, interval).unwrap();
+        service.execute(Command::DriveCheck).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // Wait until the worker consumes the signal while the foreground action is still active.
+        while service.wake.0.lock().unwrap().nudge {
+            assert!(Instant::now() < deadline, "worker did not wake");
+            thread::yield_now();
+        }
+        drop(action);
+        loop {
+            if matches!(
+                service.execute(Command::Revision).unwrap(),
+                Reply::Revision(1)
+            ) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "online check was lost");
+            thread::sleep(Duration::from_millis(5));
+        }
+        worker.shutdown(Duration::from_secs(1));
     }
 
     #[test]
@@ -1120,9 +1229,21 @@ mod tests {
         )
         .unwrap();
 
-        // Background tick must leave local library completely untouched.
+        // A background tick downloads into the dedicated Drive cache while the local folder stays active.
         service.run_background_tick();
         assert_eq!(scans.load(Ordering::SeqCst), 0);
+        assert!(next_sync.lock().unwrap().is_none());
+        assert!(service.telemetry.lock().unwrap().last_synced_at.is_some());
+        *next_sync.lock().unwrap() = Some(SyncResult {
+            root: drive_gen,
+            folder_id: "feoms-id".into(),
+            folder_name: "FEOMS".into(),
+            downloaded: 1,
+            reused: 1,
+            removed: 0,
+            changed: true,
+            commit_cursor: Some("tok-after-upload".into()),
+        });
 
         // Explicit DriveUpload while local folder is active uploads & caches Drive without clobbering local.
         let reply = service

@@ -292,6 +292,7 @@ pub(super) struct Snapshot {
 }
 
 pub(super) struct IdleBaseline {
+    pub(super) root: PathBuf,
     pub(super) cursor: String,
     pub(super) reused: usize,
     known_folders: BTreeSet<String>,
@@ -367,11 +368,19 @@ impl Store {
         self.baseline(&self.folder.join(generation_name), folder)
     }
 
-    pub(super) fn idle_baseline(&self, root: &Path, folder: &DriveFile) -> Option<IdleBaseline> {
-        let (root, manifest) = self.baseline(root, folder)?;
+    pub(super) fn idle_baseline(
+        &self,
+        root: Option<&Path>,
+        folder: &DriveFile,
+    ) -> Option<IdleBaseline> {
+        let (root, manifest) = match root {
+            Some(root) => self.baseline(root, folder),
+            None => self.committed_baseline(folder),
+        }?;
         let cursor: Cursor = read_json(&self.folder.join(CURSOR)).ok()??;
         (root.file_name()?.to_str()? == cursor.generation && !cursor.token.is_empty()).then_some(
             IdleBaseline {
+                root,
                 cursor: cursor.token,
                 reused: manifest.files.len(),
                 known_folders: manifest.known_folders,

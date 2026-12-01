@@ -185,24 +185,22 @@ impl DriveRemote for GoogleDrive {
         let folder = api.folder(folder)?;
         let store = storage::Store::open(&self.base, api.account(), &folder.id)?;
         if mode == SyncMode::Background {
-            if let Some(root) = published_root {
-                if let Some(baseline) = store.idle_baseline(root, &folder) {
-                    if let Some(commit_cursor) =
-                        api.changes_since(&folder, &baseline.cursor, cancel, |change| {
-                            baseline.unrelated(change)
-                        })?
-                    {
-                        return Ok(SyncResult {
-                            root: root.to_path_buf(),
-                            folder_id: folder.id,
-                            folder_name: folder.name,
-                            downloaded: 0,
-                            reused: baseline.reused,
-                            removed: 0,
-                            changed: false,
-                            commit_cursor: Some(commit_cursor),
-                        });
-                    }
+            if let Some(baseline) = store.idle_baseline(published_root, &folder) {
+                if let Some(commit_cursor) =
+                    api.changes_since(&folder, &baseline.cursor, cancel, |change| {
+                        baseline.unrelated(change)
+                    })?
+                {
+                    return Ok(SyncResult {
+                        root: baseline.root,
+                        folder_id: folder.id,
+                        folder_name: folder.name,
+                        downloaded: 0,
+                        reused: baseline.reused,
+                        removed: 0,
+                        changed: false,
+                        commit_cursor: Some(commit_cursor),
+                    });
                 }
             }
         }

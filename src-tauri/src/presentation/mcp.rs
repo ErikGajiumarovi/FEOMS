@@ -14,6 +14,7 @@ pub fn supports(version: &str, stdio: bool) -> bool {
 enum Argument {
     Text,
     Integer { min: u64, max: u64 },
+    Seconds,
     Paths,
 }
 
@@ -21,6 +22,7 @@ impl Argument {
     fn schema(self) -> Value {
         match self {
             Self::Text => json!({"type": "string"}),
+            Self::Seconds => json!({"type":"number", "minimum":0}),
             Self::Integer { min, max } => {
                 json!({"type": "integer", "minimum": min, "maximum": max})
             }
@@ -32,6 +34,12 @@ impl Argument {
         match self {
             Self::Text if value.is_string() => Ok(value.clone()),
             Self::Text => Err(format!("{field} must be a string")),
+            Self::Seconds if value.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0) => {
+                Ok(value.clone())
+            }
+            Self::Seconds => Err(format!(
+                "{field} must be a non-negative position in seconds"
+            )),
             Self::Integer { min, max } => {
                 // JSON Schema treats mathematically integral values such as 1.0 as integers.
                 // All supported bounds fit within the exactly representable integer range of f64.
@@ -83,7 +91,14 @@ const TOOLS: &[Tool] = &[
     tool("pause_playback", "pause", "Pause playback.", &[], Local),
     tool("resume_playback", "resume", "Resume paused playback.", &[], Local),
     tool("stop_playback", "stop", "Stop playback.", &[], Local),
-    tool("get_library", "library", "Read cached tracks with source audio metadata. Search titles and artists (case-insensitive) and page the matches. Default page size is 50.", &[
+    tool("next_track", "next", "Play the next track in library order.", &[], Local),
+    tool("previous_track", "previous", "Play the previous track in library order.", &[], Local),
+    tool("seek_playback", "seek", "Move within the current track, keeping its play or pause state.", &[("position_secs", Argument::Seconds, true)], Local),
+    tool("get_listening_history", "listening_history", "Read this device's total listened milliseconds and recent sessions with their track metadata. Newest first, default page size 50.", &[
+        ("offset", Integer { min: 0, max: u32::MAX as u64 }, false),
+        ("limit", Integer { min: 1, max: 200 }, false),
+    ], ReadLocal),
+    tool("get_library", "library", "Read cached tracks with source audio metadata. Search titles, artists and albums (case-insensitive) and page the matches. Default page size is 50.", &[
         ("query", Text, false),
         ("offset", Integer { min: 0, max: u32::MAX as u64 }, false),
         ("limit", Integer { min: 1, max: 200 }, false),
@@ -92,6 +107,7 @@ const TOOLS: &[Tool] = &[
     tool("set_local_folder", "set_folder", "Choose and scan an absolute path to a local music folder (desktop only).", &[("path", Text, true)], Local),
     tool("refresh_library", "refresh", "Rescan the active library on the device.", &[], Local),
     tool("get_drive_status", "drive_status", "Read Google Drive connection, folders and sync status.", &[], ReadLocal),
+    tool("check_drive_changes", "drive_check", "Wake the automatic Drive check. Returns immediately. Use get_drive_status to observe sync.", &[], Drive),
     tool("connect_google_drive", "drive_connect", "Start Google Drive authorization. The user may need to consent in the system UI.", &[], Drive),
     tool("disconnect_google_drive", "drive_disconnect", "Disconnect Google Drive and retain the downloaded library.", &[], Drive),
     tool("list_drive_folders", "drive_folders", "List direct child folders for a Drive folder ID. Defaults to My Drive.", &[("parent", Text, false)], ReadDrive),
@@ -355,26 +371,31 @@ fn tool_error(message: &str) -> Value {
     json!({"isError": true, "content": [{"type": "text", "text": message}]})
 }
 
+fn search_text(input: &str) -> String {
+    icu_normalizer::ComposingNormalizer::new_nfc()
+        .normalize(input)
+        .to_lowercase()
+        .replace('ё', "е")
+}
+
 fn tool_result(op: &str, mut value: Value, arguments: &Map<String, Value>) -> Value {
     match op {
         "library" => {
-            let query = arguments
-                .get("query")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_lowercase();
+            let query = search_text(arguments.get("query").and_then(Value::as_str).unwrap_or(""));
+            let terms: Vec<_> = query.split_whitespace().collect();
             let offset = arguments.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
             let limit = arguments.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
             if let Some(tracks) = value.get_mut("tracks").and_then(Value::as_array_mut) {
                 let mut matches = std::mem::take(tracks);
-                if !query.is_empty() {
+                if !terms.is_empty() {
                     matches.retain(|track| {
-                        ["title", "artist"].iter().any(|field| {
-                            track[field]
-                                .as_str()
-                                .is_some_and(|text| text.to_lowercase().contains(&query))
-                        })
+                        let fields = ["title", "artist", "album"]
+                            .iter()
+                            .filter_map(|field| track[field].as_str())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let text = search_text(&fields);
+                        terms.iter().all(|term| text.contains(term))
                     });
                 }
                 let count = matches.len();

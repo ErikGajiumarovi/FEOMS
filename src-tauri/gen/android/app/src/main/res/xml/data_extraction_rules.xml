@@ -3,6 +3,10 @@
     <device-transfer>
         <exclude domain="root" path="drive" />
         <exclude domain="root" path="agent.json" />
+        <exclude domain="root" path="listening.sqlite3" />
+        <exclude domain="root" path="listening.sqlite3-journal" />
+        <exclude domain="root" path="listening.sqlite3-wal" />
+        <exclude domain="root" path="listening.sqlite3-shm" />
         <exclude domain="sharedpref" path="feoms-drive.xml" />
     </device-transfer>
 </data-extraction-rules>

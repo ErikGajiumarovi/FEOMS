@@ -4,27 +4,92 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
     <meta name="color-scheme" content="light dark">
-    <title>FEOMS — Медиатека</title>
+    <title>FEOMS</title>
     <link rel="stylesheet" href="./styles.css">
     <script src="./app.js" defer></script>
   </head>
   <body>
     <header class="topbar">
       <div class="shell topbar-inner">
-        <div class="wordmark">FEOMS<span aria-hidden="true">.</span></div>
+        <div class="wordmark">FEOMS<span aria-hidden="true"></span></div>
+        <nav class="navigation" aria-label="Разделы">
+          <button type="button" data-view="library" aria-controls="library-panel" aria-current="page">Медиатека</button>
+          <button type="button" data-view="history" aria-controls="history-panel">История</button>
+          <button type="button" data-view="settings" aria-controls="settings-panel" aria-label="Источники и настройки">Настройки</button>
+        </nav>
       </div>
     </header>
 
-    <main class="shell main">
-      <div class="masthead">
-        <h1>Медиатека</h1>
-        <p class="folder-line">
-          <span class="icon icon-folder" aria-hidden="true"></span>
-          <span id="folder">Загрузка медиатеки…</span>
-        </p>
-      </div>
+    <main class="main" id="main">
+      <div class="shell workspace">
+        <section class="player" id="player" aria-labelledby="player-heading">
+          <div class="player-art" aria-hidden="true"></div>
+          <div class="player-copy">
+            <div class="player-header">
+              <h2 id="player-heading">Сейчас играет</h2>
+              <span class="phase" id="phase">Загрузка…</span>
+            </div>
+            <p class="now-playing-title" id="now-title">Выберите трек</p>
+            <p class="now-playing-artist" id="now-artist" hidden></p>
+          </div>
+          <p class="player-error" id="playback-error" role="status" hidden></p>
+          <details class="source-details" id="source-details" open hidden>
+            <summary>Параметры аудио</summary>
+            <dl class="source" id="source" aria-label="Параметры исходного аудио"></dl>
+          </details>
+        </section>
 
-      <section class="music-source" aria-labelledby="drive-heading">
+        <section class="page library" id="library-panel" aria-labelledby="library-heading">
+          <header class="masthead">
+            <h1 id="library-heading" tabindex="-1">Медиатека</h1>
+            <div class="library-summary">
+              <p class="folder-line"><span class="icon icon-folder" aria-hidden="true"></span><span id="folder">Загрузка медиатеки…</span></p>
+              <span id="track-count" hidden></span>
+              <span id="skipped-count" hidden></span>
+            </div>
+          </header>
+          <label class="search">
+            <span class="icon icon-search" aria-hidden="true"></span>
+            <span class="sr-only">Поиск по названию трека, исполнителю или альбому</span>
+            <input type="search" id="search" placeholder="Трек, исполнитель или альбом" autocomplete="off" spellcheck="false">
+          </label>
+          <p class="library-error" id="library-error" role="status" hidden></p>
+          <div class="empty" id="library-empty">
+            <p class="empty-title" id="empty-title">Загружаем медиатеку…</p>
+            <p class="empty-detail" id="empty-detail" hidden></p>
+            <button class="button button-quiet" id="empty-settings" type="button" hidden>Настроить источники</button>
+          </div>
+          <div class="track-grid column-labels" id="column-labels" aria-hidden="true" hidden>
+            <span></span><span>Название</span><span>Формат</span><span class="column-time">Время</span>
+          </div>
+          <ul class="tracks" id="tracks" aria-label="Треки медиатеки" role="list" hidden></ul>
+        </section>
+
+        <section class="page" id="history-panel" aria-labelledby="history-heading" hidden>
+          <header class="masthead">
+            <h1 id="history-heading" tabindex="-1">История</h1>
+          </header>
+          <div class="history-totals" id="history-totals" hidden>
+            <p class="history-total-label">Прослушано на этом устройстве</p>
+            <p class="history-total" id="history-total"></p>
+            <p class="history-total-label" id="history-sessions"></p>
+          </div>
+          <div class="history-status" id="history-status" hidden>
+            <p id="history-message" role="status"></p>
+            <button class="button button-quiet" id="history-retry" type="button" hidden>Повторить</button>
+          </div>
+          <ul class="history-list" id="history-list" aria-label="Недавние прослушивания" role="list" hidden></ul>
+          <nav class="pagination" id="history-pages" aria-label="Страницы истории" hidden>
+            <button class="button button-quiet" id="history-previous" type="button">Назад</button>
+            <span id="history-page" role="status"></span>
+            <button class="button button-quiet" id="history-next" type="button">Далее</button>
+          </nav>
+        </section>
+
+        <section class="page settings" id="settings-panel" aria-labelledby="settings-heading" hidden>
+          <header class="masthead">
+            <h1 id="settings-heading" tabindex="-1">Настройки</h1>
+          </header>
         <div class="drive-card">
           <div class="drive-info">
             <h2 id="drive-heading">Google Drive</h2>
@@ -35,7 +100,6 @@
             <button class="button button-primary" id="drive-connect" type="button" aria-disabled="true" hidden>Подключить Google Drive</button>
             <button class="button button-primary" id="drive-upload" type="button" aria-disabled="true" hidden>Добавить треки</button>
             <button class="button button-quiet" id="drive-use-feoms" type="button" aria-disabled="true" hidden>Папка FEOMS</button>
-            <button class="button button-quiet" id="drive-sync" type="button" aria-disabled="true" hidden>Синхронизировать</button>
             <button class="button button-quiet" id="drive-browse" type="button" aria-disabled="true" hidden>
               <span class="icon icon-folder" aria-hidden="true"></span><span id="drive-browse-label">Выбрать папку</span>
             </button>
@@ -67,60 +131,47 @@
             </div>
           </details>
         </div>
-      </section>
 
-      <div class="workspace">
-        <section class="player" id="player" aria-labelledby="player-heading">
-          <div class="player-header">
-            <h2 id="player-heading">Плеер</h2>
-            <span class="phase" id="phase">Загрузка…</span>
-          </div>
-          <div class="now-playing">
-            <div class="record" aria-hidden="true"><span></span></div>
-            <div class="now-playing-text">
-              <p class="now-playing-title" id="now-title">—</p>
-              <p class="now-playing-artist" id="now-artist" hidden></p>
-            </div>
-          </div>
-          <div class="player-progress">
-            <progress id="progress" aria-label="Ход воспроизведения" max="1" value="0" hidden></progress>
-            <div class="progress-placeholder" id="progress-placeholder" aria-hidden="true"></div>
-            <div class="player-times"><span id="position">0:00</span><span id="duration">—</span></div>
-          </div>
-          <div class="transport">
-            <button class="button button-accent" id="toggle" type="button" aria-disabled="true">
-              <span class="icon icon-play" id="toggle-icon" aria-hidden="true"></span><span id="toggle-label">Играть</span>
-            </button>
-            <button class="button button-player" id="stop" type="button" aria-disabled="true">
-              <span class="icon icon-stop" aria-hidden="true"></span>Стоп
-            </button>
-          </div>
-          <p class="player-error" id="playback-error" role="status" hidden></p>
-          <dl class="source" id="source" aria-label="Параметры аудио" hidden></dl>
-        </section>
-
-        <section class="library" aria-labelledby="library-heading">
-          <div class="library-header">
-            <h2 id="library-heading" tabindex="-1">Треки</h2>
-            <div class="library-summary">
-              <span id="track-count" hidden></span>
-              <span id="skipped-count" hidden></span>
-            </div>
-          </div>
-          <p class="library-error" id="library-error" role="status" hidden></p>
-          <div class="empty" id="library-empty">
-            <p class="empty-title" id="empty-title">Загружаем медиатеку</p>
-            <p class="empty-detail" id="empty-detail" hidden></p>
-          </div>
-          <div class="track-grid column-labels" id="column-labels" aria-hidden="true" hidden>
-            <span></span><span>Название</span><span>Формат</span><span class="column-time">Время</span>
-          </div>
-          <ul class="tracks" id="tracks" aria-label="Треки медиатеки" role="list" hidden></ul>
+          <p class="settings-brand"><strong>FEOMS</strong><span>Fuck Every Other Music Service</span></p>
         </section>
       </div>
       <div class="sr-only" id="announcement" role="status" aria-atomic="true"></div>
       <div class="sr-only" id="playback-announcement" role="status" aria-atomic="true"></div>
     </main>
+
+    <footer class="dock" aria-label="Управление воспроизведением">
+      <div class="shell dock-inner">
+        <div class="dock-track" aria-hidden="true">
+          <span class="dock-disc"></span>
+          <div>
+            <p id="dock-title">Выберите трек</p>
+            <p id="dock-artist" hidden></p>
+          </div>
+        </div>
+        <div class="transport" role="group" aria-label="Воспроизведение">
+          <button class="transport-button" id="previous" type="button" aria-label="Предыдущий трек" title="Предыдущий трек" aria-disabled="true">
+            <span class="icon icon-skip icon-previous" aria-hidden="true"></span>
+          </button>
+          <button class="transport-button transport-primary" id="toggle" type="button" aria-label="Играть" title="Играть" aria-disabled="true">
+            <span class="icon icon-play" id="toggle-icon" aria-hidden="true"></span>
+          </button>
+          <button class="transport-button" id="next" type="button" aria-label="Следующий трек" title="Следующий трек" aria-disabled="true">
+            <span class="icon icon-skip" aria-hidden="true"></span>
+          </button>
+          <button class="transport-button" id="stop" type="button" aria-label="Остановить" title="Остановить" aria-disabled="true">
+            <span class="icon icon-stop" aria-hidden="true"></span>
+          </button>
+        </div>
+        <div class="timeline">
+          <span id="position">0:00</span>
+          <div class="seek">
+            <progress id="seek-fill" max="1" value="0" aria-hidden="true"></progress>
+            <input type="range" id="progress" aria-label="Позиция воспроизведения" min="0" max="1" step="any" value="0" disabled>
+          </div>
+          <span id="duration">—</span>
+        </div>
+      </div>
+    </footer>
 
     <dialog class="drive-dialog" id="drive-dialog" role="dialog" aria-modal="true" aria-labelledby="drive-dialog-heading">
       <div class="dialog-header">

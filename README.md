@@ -8,11 +8,11 @@ FEOMS is a local-first music player for desktop, Android, and iOS. It syncs orig
 2. Install **libmpv** and **ffprobe**. On macOS, run `brew install mpv ffmpeg`. On Debian or Ubuntu, install `libmpv2` and `ffmpeg`. On Windows 10 (1803 or later) or Windows 11, add `ffprobe.exe` and `libmpv-2.dll` (or `mpv-2.dll`) and its dependencies to `PATH`. Match the library's architecture to FEOMS. Run `ffprobe -protocols` to confirm the build supports the `fd` or `handle` input protocol.
 3. From the repository root, run `npm ci` and `npm run dev`. Use `npm run build` to build the desktop application or `npm run build -- --bundles app` for just the macOS app bundle. Playback and indexing still require the audio dependencies at runtime.
 
-On desktop, you can also select a local folder and refresh its index.
+On desktop, you can also select a local folder and refresh its index from the source settings.
 
 ## Google Drive library
 
-Connect your account in FEOMS. The app creates or reuses a dedicated **FEOMS** folder at the root of Google Drive with read/write access. You can also select another Drive folder for reading. To upload originals, use **Add tracks** on desktop or the `drive_upload` command. From a phone, upload tracks to the FEOMS folder in Google Drive and sync them in the player.
+Connect your account in FEOMS. The app creates or reuses a dedicated **FEOMS** folder at the root of Google Drive and starts downloading its contents. You can also select another Drive folder for reading. To upload originals, use **Add tracks** on desktop or the `drive_upload` command. On a phone, add tracks to the FEOMS folder using Google Drive. The player checks for changes at startup, after connecting, when connectivity returns, and once per minute while it is running. If you select a desktop local folder, it stays active while FEOMS updates its dedicated Drive cache in the background.
 
 FEOMS uses the Drive Changes API to detect updates and downloads new or changed tracks. It verifies the size and available checksums or revisions, reuses unchanged files, and keeps the previous offline snapshot available until the new index is published. Track IDs are stable across renames and distinguish files with the same name. Downloaded music remains playable offline after disconnecting Google Drive. On phones, sync runs while FEOMS is active and checks for changes when the app returns to the foreground. [Google Drive API v3](https://developers.google.com/workspace/drive/api/guides/manage-downloads)
 
@@ -40,6 +40,14 @@ Install the mobile SDKs from the [Tauri setup guide](https://v2.tauri.app/start/
 FEOMS detects formats from file contents and selects the first audio stream. Supported desktop formats depend on the FFmpeg and libmpv builds. Mobile uses Symphonia decoders and Rodio/CPAL for output. FEOMS plays originals without creating a lossy intermediate copy. The actual output sample rate depends on the device and OS.
 
 The library shows the source codec, sample rate, bitrate, duration, channel count, and bit depth where available. The `≈` mark indicates an estimated bitrate, including the average shown for MP3. When a desktop stream with embedded artwork has no reported bitrate, FEOMS estimates it from the audio packets and stream duration.
+
+## Playback and device history
+
+Search the cached library by title, artist, or album. Use the player to pause, skip between tracks, or seek within the current recording. At the end of a track, playback continues with the next track in library order. The last track ends the sequence.
+
+History shows when each session started, which track played, how long it played, and the total listening time on this device. Pausing and resuming keep the same session. Starting the track again creates a new one. Seeking changes the playhead without adding the skipped interval. FEOMS periodically saves progress during playback and flushes it on transport changes and normal shutdown. A sudden process termination can lose progress since the last checkpoint.
+
+Each installation stores its library and history in `listening.sqlite3` in the application data directory. Track metadata includes the title, artist, album, and source audio properties when available. History retains the metadata from playback, including for tracks later removed from the library. The first launch imports the previous `library.json` index in a single transaction, so existing offline music remains accessible. FEOMS keeps listening history on the device and syncs music through Google Drive.
 
 ## Agent control
 
@@ -73,11 +81,12 @@ HTTP supports MCP `2025-11-25`, `2025-06-18`, and `2025-03-26`. Send requests to
 
 | Area | MCP tools |
 | --- | --- |
-| Player | `get_playback_state`, `play_track`, `pause_playback`, `resume_playback`, `stop_playback` |
+| Player | `get_playback_state`, `play_track`, `pause_playback`, `resume_playback`, `stop_playback`, `previous_track`, `next_track`, `seek_playback` |
+| Listening history | `get_listening_history` |
 | Library | `get_library`, `get_library_revision`, `set_local_folder` (desktop), `refresh_library`, `is_mobile` |
-| Google Drive | `get_drive_status`, `connect_google_drive`, `disconnect_google_drive`, `list_drive_folders`, `ensure_feoms_drive_folder`, `sync_drive`, `upload_tracks_to_drive` (desktop) |
+| Google Drive | `get_drive_status`, `check_drive_changes`, `connect_google_drive`, `disconnect_google_drive`, `list_drive_folders`, `ensure_feoms_drive_folder`, `sync_drive`, `upload_tracks_to_drive` (desktop) |
 
-`get_library` searches titles and artists with `query`. Pass `next_offset` as `offset` to continue. Set `limit` from 1 to 200, with 50 as the default. Pass a track's `id` to `play_track`. Uploads take absolute paths on the FEOMS device and report per-file results plus any sync error.
+`get_library` searches titles, artists, and albums with `query`. Pass `next_offset` as `offset` to continue. Set `limit` from 1 to 200, with 50 as the default. Pass a track's `id` to `play_track`. Uploads take absolute paths on the FEOMS device and report per-file results plus any sync error.
 
 The resources `feoms://state`, `feoms://library`, and `feoms://drive/status` return full JSON snapshots.
 
@@ -111,6 +120,7 @@ with urlopen(request) as response:
 | Command | Result |
 | --- | --- |
 | `drive_status` | OAuth availability, connection, `needs_reconnect`, active and writable folder details, and sync status. |
+| `drive_check` | Schedule an automatic Drive check and return immediately. |
 | `drive_connect` / `drive_disconnect` | Start system consent or disconnect the account. |
 | `drive_ensure_folder` | Find or create the dedicated FEOMS folder and sync it. |
 | `drive_upload` | Upload original audio from the absolute paths in `paths` and update the cache. |
@@ -121,6 +131,9 @@ with urlopen(request) as response:
 | `revision` | Read the index revision in the running process. |
 | `play` | Play a track by its `id`. |
 | `pause` / `resume` / `stop` | Control playback and return its state. |
+| `previous` / `next` | Play the adjacent track in library order. |
+| `seek` | Set `position_secs` on the current track. |
+| `listening_history` | Return `total_ms`, `total_sessions`, and the newest sessions on this device. Use `offset` and `limit` (default 50, maximum 200) to page through the history. |
 | `state` | Read playback phase, track ID, position, and any error. |
 
 ## Architecture

@@ -512,7 +512,7 @@ mod tests {
         use serde_json::Value;
         let library = json!({"tracks": [
             {"id":"one","title":"First","artist":"Band"},
-            {"id":"two","title":"Second","artist":"Other"},
+            {"id":"two","title":"Blue Hour","artist":"Studio Session","album":"Ёлки Café"},
             {"id":"three","title":"Third","artist":"BAND","sample_rate_hz":96000}
         ]});
         let read = |cmd: Value| {
@@ -531,6 +531,17 @@ mod tests {
         assert_eq!(page["total"], 2);
         assert_eq!(page["next_offset"], Value::Null);
         assert_eq!(page["tracks"][0]["sample_rate_hz"], 96000);
+        let response = mcp::dispatch(
+            call(json!({"query":"studio blue елки cafe\u{301}"})),
+            mcp::LATEST,
+            false,
+            read,
+        )
+        .unwrap();
+        assert_eq!(
+            response["result"]["structuredContent"]["tracks"][0]["id"],
+            "two"
+        );
         for args in [
             json!({"limit":201}),
             json!({"offset":-1}),
