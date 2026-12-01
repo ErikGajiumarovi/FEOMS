@@ -49,6 +49,7 @@ pub enum Command {
     },
     Pause,
     Resume,
+    TogglePlayback,
     Stop,
     Next,
     Previous,
@@ -541,6 +542,7 @@ impl Service {
             Command::State
             | Command::Play { .. }
             | Command::Pause
+            | Command::TogglePlayback
             | Command::Resume
             | Command::Stop
             | Command::Next

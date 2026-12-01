@@ -37,6 +37,12 @@ tokio = { version = "1", features = ["net", "sync", "time"] }
 uuid = { version = "1", features = ["v4"] }
 subtle = "2"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSDictionary", "NSObject", "NSString", "NSValue"] }
+objc2-media-player = { version = "0.3", default-features = false, features = ["std", "block2", "MPNowPlayingInfoCenter", "MPMediaItem", "MPRemoteCommand", "MPRemoteCommandCenter", "MPRemoteCommandEvent"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

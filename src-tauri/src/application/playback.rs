@@ -13,15 +13,30 @@ use uuid::Uuid;
 const OBSERVE_INTERVAL: Duration = Duration::from_millis(250);
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(3);
 
+// Platforms without system media controls discard monitor snapshots.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub struct PlaybackSnapshot {
+    pub playback: Playback,
+    pub library: Arc<Library>,
+    pub library_revision: u64,
+    pub timeline_revision: u64,
+}
+
+pub enum MonitorEvent {
+    #[cfg(target_os = "macos")]
+    Command(Command),
+    Shutdown,
+}
+
 pub struct PlaybackMonitor {
-    stop: mpsc::Sender<()>,
+    stop: mpsc::Sender<MonitorEvent>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl PlaybackMonitor {
     pub fn shutdown(&mut self) {
         if let Some(worker) = self.worker.take() {
-            let _ = self.stop.send(());
+            let _ = self.stop.send(MonitorEvent::Shutdown);
             let _ = worker.join();
         }
     }
@@ -39,6 +54,7 @@ pub(super) struct Transport {
     pending: Vec<ListenSession>,
     last_checkpoint: Option<Instant>,
     advance_error: Option<Playback>,
+    timeline_revision: u64,
 }
 
 struct ListenSession {
@@ -162,16 +178,34 @@ impl Session {
 }
 
 impl Service {
-    pub fn start_playback_monitor(self: &Arc<Self>) -> Result<PlaybackMonitor, String> {
+    pub fn start_playback_monitor<F>(
+        self: &Arc<Self>,
+        connect: impl FnOnce(mpsc::Sender<MonitorEvent>) -> F + Send + 'static,
+    ) -> Result<PlaybackMonitor, String>
+    where
+        F: FnMut(PlaybackSnapshot),
+    {
         let (stop, signal) = mpsc::channel();
         let service = Arc::clone(self);
+        let commands = stop.clone();
         let worker = thread::Builder::new()
             .name("feoms-playback".into())
             .spawn(move || {
-                while let Err(mpsc::RecvTimeoutError::Timeout) =
-                    signal.recv_timeout(OBSERVE_INTERVAL)
-                {
-                    service.observe_playback(Instant::now());
+                let mut publish = connect(commands);
+                loop {
+                    match signal.recv_timeout(OBSERVE_INTERVAL) {
+                        #[cfg(target_os = "macos")]
+                        Ok(MonitorEvent::Command(command)) => {
+                            if let Err(error) = service.execute(command) {
+                                eprintln!("Не удалось выполнить медиакоманду: {error}");
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        _ => break,
+                    }
+                    if let Some(snapshot) = service.observe_playback(Instant::now()) {
+                        publish(snapshot);
+                    }
                 }
                 service.shutdown_playback();
             })
@@ -182,17 +216,24 @@ impl Service {
         })
     }
 
-    fn observe_playback(&self, now: Instant) {
-        if let Ok(mut session) = lock(&self.session) {
-            let mut terminal = false;
-            if session.playing_root.is_some() {
-                let listening = session.transport.listening.is_some();
-                let (playback, finished) = session.sample_playback(false);
-                terminal = listening && session.transport.listening.is_none();
-                self.advance_after_finish(&mut session, playback, finished);
-            }
-            self.checkpoint_playback(&mut session, now, terminal);
-        }
+    fn observe_playback(&self, now: Instant) -> Option<PlaybackSnapshot> {
+        let mut session = lock(&self.session).ok()?;
+        let mut terminal = false;
+        let playback = if session.playing_root.is_some() {
+            let listening = session.transport.listening.is_some();
+            let (playback, finished) = session.sample_playback(false);
+            terminal = listening && session.transport.listening.is_none();
+            self.advance_after_finish(&mut session, playback, finished)
+        } else {
+            Playback::default()
+        };
+        self.checkpoint_playback(&mut session, now, terminal);
+        Some(PlaybackSnapshot {
+            playback,
+            library: Arc::clone(&session.library),
+            library_revision: session.revision,
+            timeline_revision: session.transport.timeline_revision,
+        })
     }
 
     fn shutdown_playback(&self) {
@@ -221,6 +262,11 @@ impl Service {
         let (before, finished) = session.sample_playback(false);
         let checkpoint = !matches!(command, Command::State)
             || listening && session.transport.listening.is_none();
+        let command = match command {
+            Command::TogglePlayback if before.phase == Phase::Playing => Command::Pause,
+            Command::TogglePlayback => Command::Resume,
+            other => other,
+        };
         let playback = match command {
             Command::State => Ok(self.advance_after_finish(&mut session, before, finished)),
             Command::Play { id } => self
@@ -245,12 +291,18 @@ impl Service {
             Command::Pause => {
                 let result = session.audio.pause();
                 let (state, _) = session.sample_playback(false);
+                if result.is_ok() && state.phase != before.phase {
+                    session.transport.timeline_revision += 1;
+                }
                 result.map(|()| state)
             }
             Command::Resume => {
-                self.advance_after_finish(&mut session, before, finished);
+                let before = self.advance_after_finish(&mut session, before, finished);
                 let result = session.audio.resume();
                 let (state, end) = session.sample_playback(false);
+                if result.is_ok() && state.phase != before.phase {
+                    session.transport.timeline_revision += 1;
+                }
                 result.map(|()| self.advance_after_finish(&mut session, state, end))
             }
             Command::Seek { position_secs } => {
@@ -276,6 +328,9 @@ impl Service {
                         _ => position_secs,
                     };
                     let result = session.audio.seek(target);
+                    if result.is_ok() {
+                        session.transport.timeline_revision += 1;
+                    }
                     let (state, end) = session.sample_playback(result.is_ok());
                     let state = self.advance_after_finish(&mut session, state, end);
                     result.map(|()| state)
@@ -314,6 +369,7 @@ impl Service {
         session.transport.advance_error = None;
         if result.is_ok() {
             session.finish_listening();
+            session.transport.timeline_revision += 1;
             session.transport.listening = Some(ListenSession::new(source, track, started_at));
             session.playing_root = Some(root);
         }

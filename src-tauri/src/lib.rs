@@ -58,8 +58,12 @@ pub fn run() {
                 )
                 .map_err(std::io::Error::other)?,
             );
+            #[cfg(target_os = "macos")]
+            let controls = presentation::macos_media::connect;
+            #[cfg(not(target_os = "macos"))]
+            let controls = |_| |_| {};
             let playback = service
-                .start_playback_monitor()
+                .start_playback_monitor(controls)
                 .map_err(std::io::Error::other)?;
             let background =
                 service.start_background_sync(INITIAL_SYNC_DELAY, BACKGROUND_SYNC_INTERVAL)?;

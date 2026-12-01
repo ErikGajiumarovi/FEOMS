@@ -953,7 +953,7 @@ fn plays_downloaded_mp3_and_high_rate_flac_after_offline_restart() {
         panic!("offline startup did not load a library")
     };
     assert_eq!(library.tracks, saved.tracks);
-    let mut monitor = offline.start_playback_monitor().unwrap();
+    let mut monitor = offline.start_playback_monitor(|_| |_| {}).unwrap();
     let agent = agent::start(offline.clone(), profile.path()).unwrap();
     let discovery: Value =
         serde_json::from_slice(&fs::read(profile.path().join("agent.json")).unwrap()).unwrap();

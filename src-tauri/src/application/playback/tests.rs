@@ -496,12 +496,45 @@ fn drive_source_key_survives_cache_replacement_and_distinguishes_file_ids() {
 }
 
 #[test]
+fn system_media_snapshot_follows_transport_changes() {
+    let player = Player::new(&["one", "two"]);
+    let snapshot = || player.service.observe_playback(Instant::now()).unwrap();
+    player.play("one");
+    let initial = snapshot();
+    assert_eq!(initial.playback.phase, Phase::Playing);
+    player.command(Command::Pause);
+    player.command(Command::Resume);
+    let resumed = snapshot();
+    assert_eq!(resumed.playback.phase, Phase::Playing);
+    assert_ne!(resumed.timeline_revision, initial.timeline_revision);
+    assert_eq!(player.command(Command::TogglePlayback).phase, Phase::Paused);
+    player.command(Command::Seek { position_secs: 0.5 });
+    let seek = snapshot();
+    assert_eq!(seek.playback.phase, Phase::Paused);
+    assert_eq!(seek.playback.position_secs, 0.5);
+    assert_ne!(seek.timeline_revision, initial.timeline_revision);
+    assert_eq!(
+        player.command(Command::TogglePlayback).phase,
+        Phase::Playing
+    );
+    player.finish(2.0);
+    let next = snapshot();
+    assert_eq!(next.playback.track_id.as_deref(), Some("two"));
+    assert_ne!(seek.timeline_revision, next.timeline_revision);
+    player.finish(2.0);
+    assert_eq!(snapshot().playback.phase, Phase::Stopped);
+    player.play("one");
+    player.command(Command::Stop);
+    assert!(snapshot().playback.track_id.is_none());
+}
+
+#[test]
 fn monitor_shutdown_samples_and_flushes_before_joining() {
     let player = Player::new(&["one"]);
     player.play("one");
     player.position(1.5);
     *player.history.failures.lock().unwrap() = 1;
-    let mut monitor = player.service.start_playback_monitor().unwrap();
+    let mut monitor = player.service.start_playback_monitor(|_| |_| {}).unwrap();
     monitor.shutdown();
     assert_eq!(player.checkpoints()[0].listened_ms, 1500);
     assert_eq!(player.history.write_attempts.load(Ordering::Relaxed), 2);
