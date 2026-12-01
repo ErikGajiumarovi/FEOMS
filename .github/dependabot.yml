@@ -1,6 +1,7 @@
 version: 2
 updates:
   - package-ecosystem: cargo
+    # The workspace includes the native Drive plugin and shares one lockfile.
     directory: /src-tauri
     schedule:
       interval: weekly

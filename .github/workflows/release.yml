@@ -92,9 +92,9 @@ jobs:
           npm run build -- --bundles deb -- --locked
           mkdir -p dist
           cp src-tauri/target/release/bundle/deb/*.deb dist/FEOMS-linux-x64.deb
-          dpkg-deb --contents dist/FEOMS-linux-x64.deb > package-contents.txt
-          grep -E '/usr/bin/feoms$' package-contents.txt
-          grep -E '/usr/bin/feoms-mcp$' package-contents.txt
+          dpkg-deb --extract dist/FEOMS-linux-x64.deb package-root
+          test -x package-root/usr/bin/feoms
+          test -x package-root/usr/bin/feoms-mcp
           dependencies=$(dpkg-deb -f dist/FEOMS-linux-x64.deb Depends)
           grep -F 'ffmpeg (>= 7:6.1)' <<< "$dependencies"
           grep -F 'libmpv2' <<< "$dependencies"
