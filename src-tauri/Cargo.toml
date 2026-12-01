@@ -7,6 +7,10 @@ license = "AGPL-3.0-only"
 default-run = "feoms"
 description = "Local music library and desktop player"
 
+[workspace]
+members = ["plugins/drive-native"]
+resolver = "2"
+
 [lib]
 name = "feoms_lib"
 crate-type = ["lib", "cdylib", "staticlib"]

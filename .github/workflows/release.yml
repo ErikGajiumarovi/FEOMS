@@ -34,12 +34,21 @@ jobs:
             echo "::error::Tag v$version must point to a commit in main."
             exit 1
           fi
-          successful_runs=$(gh run list --workflow ci.yml --branch main --event push \
-            --commit "$(git rev-parse HEAD)" --status success --limit 1 --json databaseId)
-          if [[ $(jq length <<< "$successful_runs") == 0 ]]; then
+          run_id=$(gh run list --workflow ci.yml --branch main --event push \
+            --commit "$(git rev-parse HEAD)" --status success --limit 1 \
+            --json databaseId --jq '.[0].databaseId // empty')
+          if [[ -z "$run_id" ]]; then
             echo "::error::The tagged commit needs a successful CI run on main. Retry after CI passes."
             exit 1
           fi
+          checks=$(gh run view "$run_id" --json jobs)
+          for check in "FEOMS CI gate" "Checks (ubuntu-24.04)" "Checks (macos-26)" "Checks (windows-2025)"; do
+            if ! jq -e --arg check "$check" \
+              'any(.jobs[]; .name == $check and .conclusion == "success")' <<< "$checks" > /dev/null; then
+              echo "::error::The tagged commit is missing a successful $check job."
+              exit 1
+            fi
+          done
 
   package:
     name: Package (${{ matrix.asset }})
@@ -86,6 +95,9 @@ jobs:
           dpkg-deb --contents dist/FEOMS-linux-x64.deb > package-contents.txt
           grep -E '/usr/bin/feoms$' package-contents.txt
           grep -E '/usr/bin/feoms-mcp$' package-contents.txt
+          dependencies=$(dpkg-deb -f dist/FEOMS-linux-x64.deb Depends)
+          grep -F 'ffmpeg (>= 7:6.1)' <<< "$dependencies"
+          grep -F 'libmpv2' <<< "$dependencies"
 
       - name: Archive macOS application
         if: runner.os == 'macOS'
