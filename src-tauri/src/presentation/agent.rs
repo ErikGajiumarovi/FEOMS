@@ -164,7 +164,7 @@ async fn execute_command(State(state): State<Arc<AgentState>>, request: Request)
     let service = Arc::clone(&state.service);
     match tauri::async_runtime::spawn_blocking(move || {
         let _permit = permit;
-        service.execute(command)
+        service.execute_agent(command)
     })
     .await
     {
@@ -227,7 +227,7 @@ async fn execute_mcp(State(state): State<Arc<AgentState>>, request: Request) -> 
             if cfg!(mobile) && matches!(command, Command::DriveUpload { .. }) {
                 return Err("Uploading local files is available in FEOMS for desktop.".into());
             }
-            let reply = state.service.execute(command)?;
+            let reply = state.service.execute_agent(command)?;
             serde_json::to_value(reply).map_err(|err| err.to_string())
         })
     })
@@ -280,14 +280,18 @@ mod tests {
     use std::net::TcpStream;
     use std::time::Instant;
 
-    use crate::application::ports::{Audio, Collection};
-    use crate::domain::{Library, Phase, Playback};
+    use crate::application::listening::ListeningStore;
+    use crate::application::ports::{Audio, Collection, MediaInspector};
+    use crate::domain::{Library, Phase, Playback, StorageInfo, Track, TrackLyrics};
+    use crate::DeviceDatabase;
+    use serde_json::Value;
 
-    struct EmptyCollection;
+    #[derive(Default)]
+    struct TestCollection(Library);
 
-    impl Collection for EmptyCollection {
+    impl Collection for TestCollection {
         fn load(&self) -> Result<Library, String> {
-            Ok(Library::default())
+            Ok(self.0.clone())
         }
 
         fn scan(&self, _: &Path) -> Result<Library, String> {
@@ -298,8 +302,8 @@ mod tests {
             unreachable!("the test only exercises playback")
         }
 
-        fn resolve(&self, _: &Path, _: &str) -> Result<PathBuf, String> {
-            unreachable!("the test only exercises playback")
+        fn resolve(&self, folder: &Path, id: &str) -> Result<PathBuf, String> {
+            Ok(folder.join(id))
         }
     }
 
@@ -308,8 +312,11 @@ mod tests {
 
     impl Audio for TestAudio {
         fn play(&mut self, id: &str, _: &Path) -> Result<(), String> {
-            self.0.track_id = Some(id.to_owned());
-            self.0.phase = Phase::Playing;
+            self.0 = Playback {
+                track_id: Some(id.to_owned()),
+                phase: Phase::Playing,
+                ..Playback::default()
+            };
             Ok(())
         }
 
@@ -328,6 +335,11 @@ mod tests {
             Ok(())
         }
 
+        fn seek(&mut self, seconds: f64) -> Result<(), String> {
+            self.0.position_secs = seconds;
+            Ok(())
+        }
+
         fn state(&mut self) -> Playback {
             self.0.clone()
         }
@@ -339,7 +351,7 @@ mod tests {
         let dir = tmp.path().join("feoms");
         let service = Arc::new(
             Service::new(
-                Box::new(EmptyCollection),
+                Box::new(TestCollection::default()),
                 Box::new(TestAudio::default()),
                 None,
             )
@@ -418,7 +430,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let service = Arc::new(
             Service::new(
-                Box::new(EmptyCollection),
+                Box::new(TestCollection::default()),
                 Box::new(TestAudio::default()),
                 None,
             )
@@ -497,6 +509,38 @@ mod tests {
             serde_json::from_str(content["text"].as_str().unwrap()).unwrap();
         assert_eq!(body["phase"], "playing");
 
+        let tool = |name, arguments| {
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{"name":name,"arguments":arguments}})
+        };
+        let volume = rpc(modern, tool("set_volume", json!({"volume":0.45})));
+        assert_eq!(volume.0, 200);
+        assert_eq!(volume.1["result"]["structuredContent"]["volume"], 0.45);
+        assert_eq!(
+            json!(service.execute(Command::State).unwrap())["volume"],
+            0.45
+        );
+        service.execute(Command::SetMuted { muted: true }).unwrap();
+        let state = rpc(modern, tool("get_playback_state", json!({}))).1;
+        assert_eq!(state["result"]["structuredContent"]["volume"], 0.45);
+        assert_eq!(state["result"]["structuredContent"]["muted"], true);
+        let unmuted = rpc(modern, tool("set_muted", json!({"muted":false}))).1;
+        assert_eq!(unmuted["result"]["structuredContent"]["muted"], false);
+        assert_eq!(
+            json!(service.execute(Command::State).unwrap())["muted"],
+            false
+        );
+
+        for (name, args) in [
+            ("set_volume", json!({"volume": -1})),
+            ("set_volume", json!({"volume": "1"})),
+            ("set_volume", json!({})),
+            ("set_muted", json!({"muted": "true"})),
+            ("set_muted", json!({"muted": 1})),
+        ] {
+            assert_eq!(rpc(modern, tool(name, args)).1["result"]["isError"], true);
+        }
+
         let batch = rpc(
             "",
             json!([read, {"jsonrpc":"2.0","method":"notifications/cancelled"}, pause]),
@@ -509,49 +553,671 @@ mod tests {
 
     #[test]
     fn mcp_library_filters_before_paging_and_rejects_bad_calls() {
-        use serde_json::Value;
-        let library = json!({"tracks": [
-            {"id":"one","title":"First","artist":"Band"},
-            {"id":"two","title":"Blue Hour","artist":"Studio Session","album":"Ёлки Café"},
-            {"id":"three","title":"Third","artist":"BAND","sample_rate_hz":96000}
-        ]});
-        let read = |cmd: Value| {
-            assert_eq!(cmd, json!({"op":"library"}));
-            Ok(library.clone())
-        };
-        let call = |arguments: Value| json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_library","arguments":arguments}});
-        let response = mcp::dispatch(
-            call(json!({"query":" band ","offset":1.0,"limit":1.0})),
-            mcp::LATEST,
-            false,
-            read,
-        )
-        .unwrap();
-        let page = &response["result"]["structuredContent"];
+        let app = McpFixture::new();
+        let args = json!({"query":" band ","offset":1.0,"limit":1.0});
+        let page = app.tool("get_library", args.clone());
         assert_eq!(page["total"], 2);
+        assert_eq!(page["offset"], 1);
+        assert_eq!(page["limit"], 1);
         assert_eq!(page["next_offset"], Value::Null);
         assert_eq!(page["tracks"][0]["sample_rate_hz"], 96000);
-        let response = mcp::dispatch(
-            call(json!({"query":"studio blue елки cafe\u{301}"})),
-            mcp::LATEST,
-            false,
-            read,
-        )
-        .unwrap();
         assert_eq!(
-            response["result"]["structuredContent"]["tracks"][0]["id"],
-            "two"
+            app.command(
+                "library_query",
+                json!({"query":" band ","offset":1,"limit":1})
+            ),
+            page
         );
+        for version in [mcp::LATEST, "2025-06-18", mcp::MARCH] {
+            let response = app.rpc(version, tool_call("get_library", args.clone()));
+            let content: Value =
+                serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(content, page);
+            assert_eq!(
+                response["result"].get("structuredContent").is_some(),
+                version != mcp::MARCH
+            );
+        }
+        assert_eq!(
+            app.tool(
+                "get_library",
+                json!({"query":"studio blue елки cafe\u{301}"})
+            )["tracks"][0]["id"],
+            SECOND
+        );
+        app.command("set_favorite", json!({"track_id":THIRD,"favorite":true}));
+        let filtered = app.tool(
+            "get_library",
+            json!({
+                "artist":"band","genre":"electronic","codec":"FLAC","lossless_only":true,
+                "hi_res_only":true,"favorites_only":true,"sort_by":"quality","sort_dir":"desc"
+            }),
+        );
+        assert_eq!(filtered["total"], 1);
+        assert_eq!(filtered["tracks"][0]["id"], THIRD);
+        assert_eq!(
+            app.tool("get_library", json!({"album":"ёлки café","limit":1}))["tracks"][0]["id"],
+            SECOND
+        );
+        assert_eq!(
+            app.tool(
+                "get_library",
+                json!({"sort_by":"duration","sort_dir":"desc","limit":1})
+            )["next_offset"],
+            1
+        );
+        let full = app.resource("feoms://library", "library");
+        assert_eq!(full["tracks"].as_array().unwrap().len(), 3);
+        assert!(full.get("next_offset").is_none());
+
         for args in [
             json!({"limit":201}),
             json!({"offset":-1}),
             json!({"unknown":false}),
+            json!({"hi_res_only":"true"}),
+            json!({"sort_dir":"backwards"}),
         ] {
-            let result =
-                mcp::dispatch(call(args.clone()), mcp::LATEST, false, |_| unreachable!()).unwrap();
+            let result = app.rpc(mcp::LATEST, tool_call("get_library", args.clone()));
             assert_eq!(result["result"]["isError"], true);
-            let result = mcp::dispatch(call(args), mcp::MARCH, false, |_| unreachable!()).unwrap();
+            let result = app.rpc(mcp::MARCH, tool_call("get_library", args));
             assert_eq!(result["error"]["code"], -32602);
+        }
+    }
+
+    const FIRST: &str = "one.mp3";
+    const SECOND: &str = "two.mp3";
+    const THIRD: &str = "three.flac";
+
+    struct TestMedia;
+
+    impl MediaInspector for TestMedia {
+        fn extract_artwork(&self, _: &Path) -> Result<Option<(String, Vec<u8>)>, String> {
+            Ok(Some(("image/png".into(), vec![1, 2, 3, 4])))
+        }
+
+        fn extract_lyrics(
+            &self,
+            _: &Path,
+            _: &Path,
+            _: bool,
+        ) -> Result<Option<TrackLyrics>, String> {
+            Ok(Some(TrackLyrics {
+                track_id: String::new(),
+                synced: false,
+                lines: vec![],
+                plain: "Test lyrics".into(),
+                source: "embedded".into(),
+            }))
+        }
+
+        fn storage_info(&self, library: &Library) -> Result<StorageInfo, String> {
+            Ok(StorageInfo {
+                track_count: library.tracks.len(),
+                ..StorageInfo::default()
+            })
+        }
+    }
+
+    struct McpFixture {
+        service: Arc<Service>,
+        db: DeviceDatabase,
+        host: String,
+        headers: String,
+        _server: AgentServer,
+        _dir: tempfile::TempDir,
+    }
+
+    impl McpFixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let db = DeviceDatabase::open(dir.path()).unwrap();
+            for id in [FIRST, SECOND, THIRD] {
+                std::fs::write(dir.path().join(id), b"cached media").unwrap();
+            }
+            let track = Track {
+                codec: "mp3".into(),
+                duration_secs: Some(60.0),
+                ..Track::default()
+            };
+            let library = Library {
+                folder: Some(dir.path().into()),
+                tracks: vec![
+                    Track {
+                        id: FIRST.into(),
+                        title: "First".into(),
+                        artist: Some("Band".into()),
+                        ..track.clone()
+                    },
+                    Track {
+                        id: SECOND.into(),
+                        title: "Blue Hour".into(),
+                        artist: Some("Studio Session".into()),
+                        album: Some("Ёлки Café".into()),
+                        ..track.clone()
+                    },
+                    Track {
+                        id: THIRD.into(),
+                        title: "Third".into(),
+                        artist: Some("BAND".into()),
+                        genre: Some("Electronic".into()),
+                        codec: "flac".into(),
+                        sample_rate_hz: Some(96_000),
+                        duration_secs: Some(90.0),
+                        has_artwork: true,
+                        has_lyrics: true,
+                        ..track
+                    },
+                ],
+                ..Library::default()
+            };
+            let service = Arc::new(
+                Service::with_stores(
+                    Box::new(TestCollection(library)),
+                    Box::new(TestAudio::default()),
+                    None,
+                    Arc::new(db.clone()),
+                    Arc::new(db.clone()),
+                )
+                .unwrap()
+                .with_media_inspector(Arc::new(TestMedia)),
+            );
+            let server = start(service.clone(), dir.path()).unwrap();
+            let connection = super::super::discovery::read(dir.path()).unwrap();
+            let host = connection
+                .mcp_url
+                .unwrap()
+                .strip_prefix("http://")
+                .unwrap()
+                .strip_suffix("/mcp")
+                .unwrap()
+                .to_owned();
+            let headers = format!(
+                "Authorization: Bearer {}\r\nAccept: {}\r\n",
+                connection.token,
+                mcp::ACCEPT
+            );
+            Self {
+                service,
+                db,
+                host,
+                headers,
+                _server: server,
+                _dir: dir,
+            }
+        }
+
+        fn command(&self, op: &str, mut args: Value) -> Value {
+            args["op"] = json!(op);
+            let command = serde_json::from_value(args).unwrap();
+            json!(self.service.execute(command).unwrap())
+        }
+
+        fn rpc(&self, version: &str, body: Value) -> Value {
+            let (status, value) = request(
+                &self.host,
+                &self.host,
+                "POST /mcp",
+                &format!("{}MCP-Protocol-Version: {version}\r\n", self.headers),
+                &body.to_string(),
+            );
+            assert_eq!(status, 200, "{body}: {value}");
+            value
+        }
+
+        fn tool(&self, name: &str, args: Value) -> Value {
+            let response = self.rpc(mcp::LATEST, tool_call(name, args));
+            assert!(response.get("error").is_none(), "{name}: {response}");
+            assert_ne!(response["result"]["isError"], true, "{name}: {response}");
+            response["result"]["structuredContent"].clone()
+        }
+
+        fn resource(&self, uri: &str, op: &str) -> Value {
+            let response = self.rpc(
+                mcp::LATEST,
+                json!({
+                    "jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":uri}
+                }),
+            );
+            let content = &response["result"]["contents"][0];
+            assert_eq!(content["uri"], uri);
+            assert_eq!(content["mimeType"], "application/json");
+            let value: Value = serde_json::from_str(content["text"].as_str().unwrap()).unwrap();
+            assert_eq!(value, self.command(op, json!({})), "{uri}");
+            value
+        }
+    }
+
+    fn tool_call(name: &str, arguments: Value) -> Value {
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}})
+    }
+
+    #[test]
+    fn mcp_queue_and_playlists_share_the_live_player() {
+        let app = McpFixture::new();
+        app.command("play", json!({"id":THIRD}));
+        let paused = app.command("pause", json!({}));
+        assert_eq!(paused["phase"], "paused");
+        assert_eq!(paused["can_next"], false);
+        app.tool("enqueue_tracks", json!({"track_ids":[FIRST, SECOND]}));
+        let state = app.command("state", json!({}));
+        assert_eq!(state["phase"], "paused");
+        assert_eq!(state["can_next"], true);
+        let moved = app.command("queue_move", json!({"from":1,"to":0}));
+        assert_eq!(moved["up_next"][0]["track_id"], SECOND);
+        assert_eq!(moved["up_next"][1]["track_id"], FIRST);
+        assert_eq!(app.tool("get_queue", json!({})), moved);
+        assert_eq!(app.resource("feoms://queue", "get_queue"), moved);
+        let second_id = &moved["up_next"][0]["item_id"];
+        let first_id = &moved["up_next"][1]["item_id"];
+        let relative = app.tool(
+            "move_queue_item",
+            json!({
+                "item_id":first_id,"delta":-1,"expected_revision":moved["revision"]
+            }),
+        );
+        assert_eq!(relative["up_next"][0]["track_id"], FIRST);
+        let stale = app.rpc(
+            mcp::LATEST,
+            tool_call(
+                "move_queue_item",
+                json!({
+                    "item_id":first_id,"delta":1,"expected_revision":moved["revision"]
+                }),
+            ),
+        );
+        assert_eq!(stale["result"]["isError"], true);
+        assert!(stale["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Stale queue revision"));
+        assert_eq!(
+            app.tool("remove_from_queue", json!({"item_id":second_id}))["up_next"][0]["track_id"],
+            FIRST
+        );
+        assert_eq!(app.tool("clear_queue", json!({}))["up_next"], json!([]));
+
+        let playlist = app.tool(
+            "create_playlist",
+            json!({"name":"Offline mix","description":"Test"}),
+        );
+        let id = &playlist["id"];
+        let added = app.tool(
+            "add_to_playlist",
+            json!({"playlist_id":id,"track_ids":[FIRST,THIRD]}),
+        );
+        let relative = app.tool(
+            "reorder_playlist",
+            json!({"playlist_id":id,"item_id":added["items"][0]["item_id"],"delta":1}),
+        );
+        assert_eq!(relative["items"][0]["track_id"], THIRD);
+        app.tool(
+            "reorder_playlist",
+            json!({"playlist_id":id,"from":0.0,"to":0}),
+        );
+        let ordered = app.command("get_playlist", json!({"id":id}));
+        assert_eq!(ordered["items"][0]["track_id"], THIRD);
+        assert_eq!(ordered, app.tool("get_playlist", json!({"id":id})));
+        let export = app.tool("export_playlist_m3u", json!({"playlist_id":id}));
+        assert!(export["content"].as_str().unwrap().starts_with("#EXTM3U"));
+        assert_eq!(export["track_count"], 2);
+        let report = app.tool(
+            "import_playlist_m3u",
+            json!({"name":"Imported","content":export["content"]}),
+        );
+        assert_eq!(report["matched"], 2);
+        assert_eq!(report["unmatched"], 0);
+        let imported = &report["playlist_id"];
+        let summaries = app.resource("feoms://playlists", "list_playlists");
+        assert_eq!(summaries, app.tool("list_playlists", json!({}))["value"]);
+        assert_eq!(summaries.as_array().unwrap().len(), 2);
+        let imported_playlist = app.tool("get_playlist", json!({"id":imported}));
+        app.tool(
+            "play_playlist",
+            json!({
+                "playlist_id":imported,"start_item_id":imported_playlist["items"][0]["item_id"]
+            }),
+        );
+        let state = app.command("state", json!({}));
+        assert_eq!(state["track_id"], THIRD);
+        assert_eq!(state["phase"], "playing");
+        assert_eq!(state["context_name"], "Imported");
+        let queue = app.command("queue_add", json!({"track_ids":[SECOND],"position":"next"}));
+        let played = app.tool(
+            "play_queue_item",
+            json!({"item_id":queue["up_next"][0]["item_id"],"expected_revision":queue["revision"]}),
+        );
+        assert_eq!(played["track_id"], SECOND);
+        assert_eq!(played, app.command("state", json!({})));
+        assert_eq!(app.command("next", json!({}))["track_id"], FIRST);
+        let queue = app.tool("get_queue", json!({}));
+        assert_eq!(queue["up_next"], json!([]));
+        let jumped = app.tool(
+            "play_context_index",
+            json!({"index":0,"expected_revision":queue["revision"]}),
+        );
+        assert_eq!(jumped["track_id"], THIRD);
+        assert_eq!(jumped, app.command("state", json!({})));
+        app.command("pause", json!({}));
+        assert_eq!(app.tool("get_playback_state", json!({}))["phase"], "paused");
+        let renamed = app.tool("update_playlist", json!({"id":id,"name":"Renamed"}));
+        assert_eq!(renamed["name"], "Renamed");
+        let reduced = app.tool(
+            "remove_from_playlist",
+            json!({"playlist_id":id,"item_id":ordered["items"][1]["item_id"]}),
+        );
+        assert_eq!(reduced["items"].as_array().unwrap().len(), 1);
+        app.tool("delete_playlist", json!({"id":id}));
+        assert_eq!(
+            app.tool("list_playlists", json!({}))["value"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn mcp_audio_and_library_extras_share_state_with_ui_commands() {
+        let app = McpFixture::new();
+        app.tool(
+            "play_context",
+            json!({"kind":"custom","name":"Set","track_ids":[FIRST,THIRD],"start_track_id":THIRD}),
+        );
+        assert_eq!(app.command("state", json!({}))["context_name"], "Set");
+        app.command("seek", json!({"position_secs":5.0}));
+        app.command("pause", json!({}));
+        app.command("stop", json!({}));
+        assert_eq!(
+            app.tool("resume_last_playback", json!({}))["position_secs"],
+            5.0
+        );
+
+        app.tool("set_playback_speed", json!({"speed":1.25}));
+        app.tool("set_repeat_mode", json!({"mode":"all"}));
+        app.tool("set_shuffle", json!({"enabled":true}));
+        app.tool("set_replay_gain", json!({"mode":"album"}));
+        let bands = json!([-12, -6, -3, 0, 0, 0, 1.5, 3, 6, 12]);
+        app.tool(
+            "set_equalizer",
+            json!({"enabled":true,"preset":"custom","bands":bands}),
+        );
+        let settings = app.resource("feoms://audio-settings", "get_audio_settings");
+        assert_eq!(app.tool("get_audio_settings", json!({})), settings);
+        assert_eq!(settings["speed"], 1.25);
+        assert_eq!(settings["repeat_mode"], "all");
+        assert_eq!(settings["shuffle"], true);
+        assert_eq!(settings["replay_gain"], "album");
+        assert_eq!(settings["equalizer"]["preset"], "custom");
+        assert_eq!(
+            settings["equalizer"]["bands"],
+            json!([-12.0, -6.0, -3.0, 0.0, 0.0, 0.0, 1.5, 3.0, 6.0, 12.0])
+        );
+        app.command("set_shuffle", json!({"enabled":false}));
+        assert_eq!(app.tool("get_audio_settings", json!({}))["shuffle"], false);
+
+        app.tool("set_ab_loop", json!({"start_secs":2.0}));
+        app.tool("set_ab_loop", json!({"end_secs":10.0}));
+        assert_eq!(
+            app.command("state", json!({}))["ab_loop"],
+            json!({"start_secs":2.0,"end_secs":10.0})
+        );
+        app.command("clear_ab_loop", json!({}));
+        assert!(app.tool("get_playback_state", json!({}))["ab_loop"].is_null());
+        assert!(app.tool("clear_ab_loop", json!({}))["ab_loop"].is_null());
+        app.tool("set_sleep_timer", json!({"after_current_track":true}));
+        assert_eq!(
+            app.command("state", json!({}))["sleep_timer"]["after_current_track"],
+            true
+        );
+        assert!(app.tool("cancel_sleep_timer", json!({}))["sleep_timer"].is_null());
+
+        assert_eq!(
+            app.tool("set_favorite", json!({"track_id":THIRD,"favorite":true}))["value"],
+            true
+        );
+        assert_eq!(app.command("state", json!({}))["is_favorite"], true);
+        let favorites = app.resource("feoms://favorites", "get_favorites");
+        assert_eq!(app.tool("get_favorites", json!({}))["value"], favorites);
+        assert_eq!(favorites[0]["id"], THIRD);
+        assert_eq!(
+            app.tool("get_smart_playlist", json!({"kind":"favorites"}))["value"],
+            favorites
+        );
+        assert_eq!(
+            app.tool("toggle_favorite", json!({"track_id":THIRD}))["value"],
+            false
+        );
+        assert_eq!(
+            app.tool("list_albums", json!({}))["value"][0]["title"],
+            "Ёлки Café"
+        );
+        assert_eq!(
+            app.tool("list_artists", json!({}))["value"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            app.tool("list_genres", json!({}))["value"][0]["name"],
+            "Electronic"
+        );
+
+        let bookmark = app.tool(
+            "add_bookmark",
+            json!({"track_id":THIRD,"position_secs":3.0,"label":"Verse"}),
+        );
+        assert_eq!(
+            app.command("list_bookmarks", json!({"track_id":THIRD}))[0],
+            bookmark
+        );
+        assert_eq!(
+            app.tool("list_bookmarks", json!({"track_id":THIRD}))["value"][0],
+            bookmark
+        );
+        app.tool("delete_bookmark", json!({"id":bookmark["id"]}));
+        assert_eq!(app.command("list_bookmarks", json!({})), json!([]));
+
+        let artwork = app.tool("get_track_artwork", json!({"id":THIRD}));
+        assert_eq!(artwork["available"], true);
+        assert_eq!(artwork["byte_len"], 4);
+        assert!(artwork.get("data_base64").is_none());
+        assert_eq!(
+            app.tool("get_track_artwork", json!({"id":THIRD,"include_data":true}))["data_base64"],
+            "AQIDBA=="
+        );
+        assert_eq!(
+            app.tool("get_track_lyrics", json!({"id":THIRD}))["plain"],
+            "Test lyrics"
+        );
+        let storage = app.resource("feoms://storage", "get_storage_info");
+        assert_eq!(storage["track_count"], 3);
+        assert_eq!(storage, app.tool("get_storage_info", json!({})));
+
+        app.tool(
+            "play_library_query",
+            json!({
+                "artist":"band","sort_dir":"desc","start_track_id":THIRD,"name":"Band tracks"
+            }),
+        );
+        let queue = app.command("get_queue", json!({}));
+        assert_eq!(queue["context_tracks"], json!([THIRD, FIRST]));
+        assert_eq!(queue["next_context_index"], 1);
+        assert_eq!(app.command("next", json!({}))["track_id"], FIRST);
+    }
+
+    #[test]
+    fn mcp_history_filters_and_mutations_use_the_device_history() {
+        let app = McpFixture::new();
+        let library = app.command("library", json!({}));
+        for (id, milliseconds, track) in [
+            ("first", 1000, &library["tracks"][0]),
+            ("second", 2000, &library["tracks"][1]),
+        ] {
+            let track: Track = serde_json::from_value(track.clone()).unwrap();
+            app.db
+                .checkpoint(id, &track.id, &track, 1_700_000_000, milliseconds)
+                .unwrap();
+        }
+        let history = app.tool(
+            "get_listening_history",
+            json!({"query":"ЕЛКИ cafe\u{301}","limit":1}),
+        );
+        assert_eq!(history["total_sessions"], 1);
+        assert_eq!(history["entries"][0]["session_id"], "second");
+        let stats = app.resource("feoms://stats", "listening_stats");
+        assert_eq!(stats["total_ms"], 3000);
+        assert_eq!(stats["total_sessions"], 2);
+        assert_eq!(stats, app.tool("get_listening_stats", json!({})));
+        assert_eq!(
+            app.tool("get_listening_stats", json!({"days":7,"limit":1}))["period_days"],
+            7
+        );
+
+        assert_eq!(
+            app.tool("delete_history_entry", json!({"session_id":"second"}))["value"],
+            true
+        );
+        assert_eq!(
+            app.command("listening_history", json!({}))["total_sessions"],
+            1
+        );
+        assert_eq!(app.tool("clear_listening_history", json!({}))["value"], 1);
+        assert_eq!(
+            app.command("listening_history", json!({}))["total_sessions"],
+            0
+        );
+    }
+
+    #[test]
+    fn advertised_mcp_schemas_validate_arguments_and_dispatch_application_commands() {
+        let list = mcp::dispatch(
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+            mcp::LATEST,
+            false,
+            |_| unreachable!(),
+        )
+        .unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for tool in list["result"]["tools"].as_array().unwrap() {
+            let name = tool["name"].as_str().unwrap();
+            let schema = &tool["inputSchema"];
+            assert!(seen.insert(name), "{name}");
+            assert!(!tool["description"].as_str().unwrap().is_empty(), "{name}");
+            assert_eq!(schema["type"], "object", "{name}");
+            assert_eq!(schema["additionalProperties"], false, "{name}");
+            let read_only = name.starts_with("get_")
+                || name.starts_with("list_")
+                || matches!(name, "is_mobile" | "export_playlist_m3u");
+            let open_world = matches!(
+                name,
+                "check_drive_changes"
+                    | "connect_google_drive"
+                    | "disconnect_google_drive"
+                    | "list_drive_folders"
+                    | "ensure_feoms_drive_folder"
+                    | "upload_tracks_to_drive"
+                    | "sync_drive"
+            );
+            assert_eq!(tool["annotations"]["readOnlyHint"], read_only, "{name}");
+            assert_eq!(tool["annotations"]["openWorldHint"], open_world, "{name}");
+
+            let fields = schema["properties"].as_object().unwrap();
+            let required = schema["required"].as_array().unwrap();
+            let valid: serde_json::Map<String, Value> = required
+                .iter()
+                .map(|key| {
+                    let key = key.as_str().unwrap();
+                    (key.to_owned(), sample_argument(&fields[key]))
+                })
+                .collect();
+            let response =
+                mcp::dispatch(tool_call(name, json!(valid)), mcp::LATEST, false, |cmd| {
+                    match name {
+                        "enqueue_tracks" => assert_eq!(cmd["position"], "end"),
+                        "get_track_artwork" => assert_eq!(cmd["include_data"], false),
+                        "get_library" => assert_eq!(cmd, json!({"op":"library_query"})),
+                        _ => {}
+                    }
+                    let _: Command = serde_json::from_value(cmd)
+                        .unwrap_or_else(|error| panic!("{name}: {error}"));
+                    Ok(json!({}))
+                })
+                .unwrap();
+            assert_eq!(
+                response["result"]["isError"],
+                Value::Null,
+                "{name}: {response}"
+            );
+
+            let reject = |args| {
+                let response = mcp::dispatch(tool_call(name, args), mcp::LATEST, false, |_| {
+                    panic!("Invalid arguments reached {name}")
+                })
+                .unwrap();
+                assert_eq!(response["result"]["isError"], true, "{name}: {response}");
+            };
+            let mut unknown = valid.clone();
+            unknown.insert("unknown".into(), json!(false));
+            reject(json!(unknown));
+            for key in fields.keys() {
+                let mut invalid = valid.clone();
+                invalid.insert(key.clone(), Value::Null);
+                reject(json!(invalid));
+            }
+            for key in required {
+                let mut missing = valid.clone();
+                missing.remove(key.as_str().unwrap());
+                reject(json!(missing));
+            }
+        }
+
+        for (name, args) in [
+            ("set_playback_speed", json!({"speed":0.499})),
+            ("set_playback_speed", json!({"speed":2.001})),
+            ("set_repeat_mode", json!({"mode":"ALL"})),
+            (
+                "set_equalizer",
+                json!({"enabled":true,"preset":"custom","bands":vec![0; 9]}),
+            ),
+            (
+                "set_equalizer",
+                json!({"enabled":true,"preset":"custom","bands":vec![12.01; 10]}),
+            ),
+            ("set_sleep_timer", json!({"minutes":1441})),
+            ("set_sleep_timer", json!({"minutes":1.5})),
+            ("enqueue_tracks", json!({"track_ids":[]})),
+            ("enqueue_tracks", json!({"track_ids":[1]})),
+            ("move_queue_item", json!({"from":4294967296_u64,"to":0})),
+            (
+                "add_bookmark",
+                json!({"track_id":FIRST,"position_secs":-0.1,"label":"Bad"}),
+            ),
+            ("get_listening_stats", json!({"days":3651})),
+            ("get_listening_stats", json!({"limit":101})),
+        ] {
+            let response = mcp::dispatch(tool_call(name, args), mcp::LATEST, false, |_| {
+                panic!("Out-of-range argument reached {name}")
+            })
+            .unwrap();
+            assert_eq!(response["result"]["isError"], true, "{name}: {response}");
+        }
+    }
+
+    fn sample_argument(schema: &Value) -> Value {
+        match schema["type"].as_str().unwrap() {
+            "string" => schema["enum"]
+                .get(0)
+                .cloned()
+                .unwrap_or_else(|| json!("sample")),
+            "number" | "integer" => schema["minimum"].clone(),
+            "boolean" => json!(false),
+            "array" => {
+                let item = sample_argument(&schema["items"]);
+                json!(vec![item; schema["minItems"].as_u64().unwrap() as usize])
+            }
+            other => panic!("Unexpected schema type: {other}"),
         }
     }
 

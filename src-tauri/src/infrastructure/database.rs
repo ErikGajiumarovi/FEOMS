@@ -1,19 +1,21 @@
+mod listening;
+mod user_data;
+
 use super::collection;
 use crate::{
-    application::{
-        listening::{ListenEntry, ListeningHistory, ListeningStore},
-        ports::Collection,
-    },
-    domain::{DriveFolder, Library, Track},
+    application::ports::Collection,
+    domain::{DriveFolder, Library},
 };
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection, Params, Row, TransactionBehavior};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
 };
 
 const DATABASE_FILE: &str = "listening.sqlite3";
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 3;
+const SCHEMA_V3: &str =
+    "CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);";
 const INITIAL_SCHEMA: &str = "
     CREATE TABLE active_library (
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -64,6 +66,9 @@ impl DeviceDatabase {
             }
         }
         let mut connection = Connection::open(path).map_err(database_error)?;
+        connection
+            .pragma_update(None, "foreign_keys", true)
+            .map_err(database_error)?;
         Self::migrate(&mut connection, &profile)?;
         Ok(Self(Arc::new(Database {
             profile,
@@ -80,25 +85,42 @@ impl DeviceDatabase {
             .map_err(database_error)?;
         match version {
             SCHEMA_VERSION => return Ok(()),
-            0 => {}
+            0 => {
+                transaction
+                    .execute_batch(INITIAL_SCHEMA)
+                    .map_err(database_error)?;
+                let library = collection::read_legacy_index(profile)?;
+                let folder = if library.drive.is_some() {
+                    Some(collection::relative_drive_root(library.folder.as_deref())?)
+                } else {
+                    library.folder.clone()
+                };
+                write_library(&transaction, &library, folder.as_deref())?;
+            }
+            1 | 2 => {}
             _ => return Err(format!("Неизвестная версия базы данных FEOMS: {version}.")),
         }
-
+        if version < 2 {
+            transaction
+                .execute_batch(user_data::SCHEMA_V2)
+                .map_err(database_error)?;
+        }
         transaction
-            .execute_batch(INITIAL_SCHEMA)
+            .execute_batch(SCHEMA_V3)
             .map_err(database_error)?;
-        let library = collection::read_legacy_index(profile)?;
-        let folder = if library.drive.is_some() {
-            Some(collection::relative_drive_root(library.folder.as_deref())?)
-        } else {
-            library.folder.clone()
-        };
-        write_library(&transaction, &library, folder.as_deref())?;
         transaction
             .pragma_update(None, "user_version", SCHEMA_VERSION)
             .map_err(database_error)?;
         // The old index remains available for recovery. The schema version marks a committed import.
         transaction.commit().map_err(database_error)
+    }
+
+    pub fn database_path(&self) -> PathBuf {
+        self.profile_dir().join(DATABASE_FILE)
+    }
+
+    pub fn profile_dir(&self) -> &Path {
+        &self.0.profile
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Connection>, String> {
@@ -108,6 +130,18 @@ impl DeviceDatabase {
 
 fn database_error(error: impl std::fmt::Display) -> String {
     format!("Ошибка базы данных FEOMS: {error}")
+}
+
+fn query_rows<T>(
+    connection: &Connection,
+    sql: &str,
+    args: impl Params,
+    map: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>, String> {
+    let mut statement = connection.prepare(sql).map_err(database_error)?;
+    let rows = statement.query_map(args, map).map_err(database_error)?;
+    rows.collect::<rusqlite::Result<_>>()
+        .map_err(database_error)
 }
 
 fn write_library(
@@ -214,90 +248,13 @@ impl Collection for DeviceDatabase {
     }
 }
 
-impl ListeningStore for DeviceDatabase {
-    fn checkpoint(
-        &self,
-        session_id: &str,
-        source_key: &str,
-        track: &Track,
-        started_at: u64,
-        listened_ms: u64,
-    ) -> Result<(), String> {
-        if listened_ms == 0 {
-            return Ok(());
-        }
-        let metadata = serde_json::to_string(track).map_err(database_error)?;
-        let changed = self
-            .lock()?
-            .execute(
-                "INSERT INTO listening_sessions
-                    (session_id, source_key, track_id, track_metadata, started_at, listened_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT (session_id) DO UPDATE SET
-                    listened_ms = MAX(listening_sessions.listened_ms, excluded.listened_ms)
-                 WHERE listening_sessions.source_key = excluded.source_key
-                    AND listening_sessions.track_id = excluded.track_id
-                    AND listening_sessions.started_at = excluded.started_at",
-                params![
-                    session_id,
-                    source_key,
-                    track.id,
-                    metadata,
-                    started_at,
-                    listened_ms
-                ],
-            )
-            .map_err(database_error)?;
-        if changed == 0 {
-            return Err(
-                "Сеанс прослушивания уже связан с другим треком, источником или временем начала."
-                    .into(),
-            );
-        }
-        Ok(())
-    }
-
-    fn history(&self, offset: u32, limit: u32) -> Result<ListeningHistory, String> {
-        let mut connection = self.lock()?;
-        let transaction = connection.transaction().map_err(database_error)?;
-        let (total_ms, total_sessions) = transaction
-            .query_row(
-                "SELECT COALESCE(SUM(listened_ms), 0), COUNT(*) FROM listening_sessions",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .map_err(database_error)?;
-        let mut statement = transaction
-            .prepare(
-                "SELECT session_id, source_key, track_metadata, started_at, listened_ms
-                 FROM listening_sessions ORDER BY started_at DESC, sequence DESC LIMIT ?1 OFFSET ?2",
-            )
-            .map_err(database_error)?;
-        let mut rows = statement
-            .query(params![limit, offset])
-            .map_err(database_error)?;
-        let mut entries = Vec::new();
-        while let Some(row) = rows.next().map_err(database_error)? {
-            let metadata: String = row.get(2).map_err(database_error)?;
-            entries.push(ListenEntry {
-                session_id: row.get(0).map_err(database_error)?,
-                source_key: row.get(1).map_err(database_error)?,
-                track: serde_json::from_str(&metadata).map_err(database_error)?,
-                started_at: row.get(3).map_err(database_error)?,
-                listened_ms: row.get(4).map_err(database_error)?,
-            });
-        }
-        Ok(ListeningHistory {
-            total_ms,
-            total_sessions,
-            entries,
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        application::listening::{ListeningHistory, ListeningStore},
+        domain::Track,
+    };
     use std::fs;
 
     fn track(title: &str) -> Track {
@@ -313,6 +270,7 @@ mod tests {
             bit_depth: Some(24),
             channels: Some(2),
             duration_secs: Some(172.5),
+            ..Track::default()
         }
     }
 
@@ -558,3 +516,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "database/wave1_tests.rs"]
+mod wave1_tests;

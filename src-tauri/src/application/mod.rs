@@ -1,13 +1,23 @@
+mod catalog;
+#[cfg(desktop)]
+pub(crate) use catalog::{m3u_filename, write_m3u_track};
 pub mod drive;
 pub mod listening;
 pub mod playback;
 pub mod ports;
+pub mod store;
 
-use crate::domain::{DriveFolder, Library, Phase, Playback};
+use crate::domain::{
+    AlbumSummary, ArtistSummary, AudioSettings, Bookmark, DriveFolder, GenreSummary, Library,
+    LibraryPage, LibrarySortBy, ListeningStats, M3uExport, M3uImportReport, Phase, Playback,
+    PlaybackContextKind, Playlist, PlaylistSummary, QueueInsertPosition, QueueState, RepeatMode,
+    ReplayGainMode, SmartPlaylistKind, SortDirection, StorageInfo, Track, TrackArtwork,
+    TrackLyrics,
+};
 use drive::{AuthStatus, Drive, DriveItem, DriveStatus, SyncMode, SyncResult, UploadReport};
 use listening::{ListeningHistory, ListeningStore};
-use playback::Transport;
-use ports::{Audio, Collection};
+use playback::{PlaybackEvent, Transport};
+use ports::{Audio, Collection, MediaInspector, NoMediaInspector};
 use serde::{Deserialize, Serialize};
 use std::{
     path::PathBuf,
@@ -18,12 +28,20 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use store::{InMemoryUserDataStore, UserDataStore};
+
+const METADATA_INDEX_VERSION: &str = "2";
+const METADATA_INDEX_KEY: &str = "metadata_index_version";
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
     IsMobile,
     DriveStatus,
+    DriveDownloads {
+        offset: Option<u32>,
+        limit: Option<u32>,
+    },
     DriveCheck,
     DriveConnect,
     DriveDisconnect,
@@ -46,20 +64,218 @@ pub enum Command {
     State,
     Play {
         id: String,
+        #[serde(default)]
+        expected_source_key: Option<String>,
     },
     Pause,
     Resume,
     TogglePlayback,
+    SetVolume {
+        volume: f64,
+    },
+    SetMuted {
+        muted: bool,
+    },
     Stop,
     Next,
     Previous,
     Seek {
         position_secs: f64,
     },
-    ListeningHistory {
+    PlayContext {
+        kind: PlaybackContextKind,
+        id: Option<String>,
+        name: Option<String>,
+        track_ids: Option<Vec<String>>,
+        start_track_id: Option<String>,
+    },
+    ResumeLastPlayback,
+    GetAudioSettings,
+    SetPlaybackSpeed {
+        speed: f64,
+    },
+    SetRepeatMode {
+        mode: RepeatMode,
+    },
+    SetShuffle {
+        enabled: bool,
+    },
+    SetReplayGain {
+        mode: ReplayGainMode,
+    },
+    SetEqualizer {
+        enabled: bool,
+        preset: String,
+        bands: Option<[f32; 10]>,
+    },
+    SetAbLoop {
+        start_secs: Option<f64>,
+        end_secs: Option<f64>,
+    },
+    ClearAbLoop,
+    SetSleepTimer {
+        minutes: Option<u32>,
+        #[serde(default)]
+        after_current_track: bool,
+    },
+    CancelSleepTimer,
+    GetQueue,
+    QueueAdd {
+        track_ids: Vec<String>,
+        position: QueueInsertPosition,
+    },
+    QueueRemove {
+        item_id: Option<String>,
+        index: Option<usize>,
+    },
+    QueueMove {
+        #[serde(default)]
+        from: Option<usize>,
+        #[serde(default)]
+        to: Option<usize>,
+        #[serde(default)]
+        item_id: Option<String>,
+        #[serde(default)]
+        delta: Option<i32>,
+        #[serde(default)]
+        expected_revision: Option<u64>,
+    },
+    QueueClear,
+    QueuePlayItem {
+        item_id: String,
+        #[serde(default)]
+        expected_revision: Option<u64>,
+    },
+    QueuePlayContextIndex {
+        index: usize,
+        #[serde(default)]
+        expected_revision: Option<u64>,
+    },
+    GetFavorites,
+    SetFavorite {
+        track_id: String,
+        favorite: bool,
+    },
+    ToggleFavorite {
+        track_id: String,
+    },
+    ListPlaylists,
+    GetPlaylist {
+        id: String,
+    },
+    CreatePlaylist {
+        name: String,
+        description: Option<String>,
+    },
+    UpdatePlaylist {
+        id: String,
+        name: String,
+        description: Option<String>,
+    },
+    DeletePlaylist {
+        id: String,
+    },
+    AddToPlaylist {
+        playlist_id: String,
+        track_ids: Vec<String>,
+    },
+    RemoveFromPlaylist {
+        playlist_id: String,
+        item_id: String,
+    },
+    ReorderPlaylist {
+        playlist_id: String,
+        #[serde(default)]
+        from: Option<usize>,
+        #[serde(default)]
+        to: Option<usize>,
+        #[serde(default)]
+        item_id: Option<String>,
+        #[serde(default)]
+        delta: Option<i32>,
+    },
+    PlayPlaylist {
+        playlist_id: String,
+        start_track_id: Option<String>,
+        #[serde(default)]
+        start_item_id: Option<String>,
+    },
+    ExportPlaylistM3u {
+        playlist_id: String,
+    },
+    ImportPlaylistM3u {
+        name: String,
+        content: String,
+        #[serde(default)]
+        base_dir: Option<PathBuf>,
+    },
+    GetSmartPlaylist {
+        kind: SmartPlaylistKind,
+    },
+    ListAlbums,
+    ListArtists,
+    ListGenres,
+    LibraryQuery {
+        query: Option<String>,
+        artist: Option<String>,
+        album: Option<String>,
+        genre: Option<String>,
+        codec: Option<String>,
+        lossless_only: Option<bool>,
+        hi_res_only: Option<bool>,
+        favorites_only: Option<bool>,
+        sort_by: Option<LibrarySortBy>,
+        sort_dir: Option<SortDirection>,
         offset: Option<u32>,
         limit: Option<u32>,
     },
+    PlayLibraryQuery {
+        query: Option<String>,
+        artist: Option<String>,
+        album: Option<String>,
+        genre: Option<String>,
+        codec: Option<String>,
+        lossless_only: Option<bool>,
+        hi_res_only: Option<bool>,
+        favorites_only: Option<bool>,
+        sort_by: Option<LibrarySortBy>,
+        sort_dir: Option<SortDirection>,
+        start_track_id: Option<String>,
+        name: Option<String>,
+    },
+    GetTrackArtwork {
+        id: String,
+        include_data: Option<bool>,
+    },
+    GetTrackLyrics {
+        id: String,
+    },
+    ListBookmarks {
+        track_id: Option<String>,
+    },
+    AddBookmark {
+        track_id: String,
+        position_secs: f64,
+        label: String,
+    },
+    DeleteBookmark {
+        id: String,
+    },
+    ListeningHistory {
+        offset: Option<u32>,
+        limit: Option<u32>,
+        #[serde(default)]
+        query: Option<String>,
+    },
+    ListeningStats {
+        days: Option<u32>,
+        limit: Option<u32>,
+    },
+    DeleteHistoryEntry {
+        session_id: String,
+    },
+    ClearListeningHistory,
+    GetStorageInfo,
 }
 
 #[derive(Serialize)]
@@ -68,6 +284,7 @@ pub enum Reply {
     Scheduled(bool),
     IsMobile(bool),
     DriveStatus(DriveStatus),
+    DriveDownloads(drive::DownloadPage),
     AuthStatus(AuthStatus),
     Folder(DriveItem),
     Folders(Vec<DriveItem>),
@@ -76,11 +293,32 @@ pub enum Reply {
     Revision(u64),
     Playback(Playback),
     ListeningHistory(ListeningHistory),
+    AudioSettings(AudioSettings),
+    Queue(QueueState),
+    Tracks(Vec<Track>),
+    Favorite(bool),
+    Playlists(Vec<PlaylistSummary>),
+    Playlist(Playlist),
+    M3uExport(M3uExport),
+    M3uImportReport(M3uImportReport),
+    Albums(Vec<AlbumSummary>),
+    Artists(Vec<ArtistSummary>),
+    Genres(Vec<GenreSummary>),
+    LibraryPage(LibraryPage),
+    TrackArtwork(TrackArtwork),
+    TrackLyrics(Option<TrackLyrics>),
+    Bookmarks(Vec<Bookmark>),
+    Bookmark(Bookmark),
+    Deleted(bool),
+    Cleared(u64),
+    ListeningStats(ListeningStats),
+    StorageInfo(StorageInfo),
 }
 
 struct Session {
     library: Arc<Library>,
     audio: Box<dyn Audio>,
+    audio_settings: AudioSettings,
     /// Root directory currently opened by `audio`, kept from pruning while active.
     playing_root: Option<PathBuf>,
     transport: Transport,
@@ -178,8 +416,11 @@ impl Drop for TelemetryGuard<'_> {
 pub struct Service {
     collection: Box<dyn Collection>,
     history: Arc<dyn ListeningStore>,
+    user_data: Arc<dyn UserDataStore>,
+    media: Arc<dyn MediaInspector>,
     session: Mutex<Session>,
     scan_lock: Mutex<()>,
+    enrichment_attempted: AtomicBool,
     drive: Option<Drive>,
     drive_action: Mutex<()>,
     telemetry: Mutex<SyncTelemetry>,
@@ -234,24 +475,58 @@ impl Service {
         drive: Option<Drive>,
         history: Arc<dyn ListeningStore>,
     ) -> Result<Self, String> {
+        Self::with_stores(
+            collection,
+            audio,
+            drive,
+            history,
+            Arc::new(InMemoryUserDataStore::default()),
+        )
+    }
+
+    pub fn with_stores(
+        collection: Box<dyn Collection>,
+        mut audio: Box<dyn Audio>,
+        drive: Option<Drive>,
+        history: Arc<dyn ListeningStore>,
+        user_data: Arc<dyn UserDataStore>,
+    ) -> Result<Self, String> {
         let library = Arc::new(collection.load()?);
+        if library.folder.is_none() && library.tracks.is_empty() {
+            user_data.set_meta(METADATA_INDEX_KEY, METADATA_INDEX_VERSION)?;
+        }
+        let settings = user_data.load_audio_settings()?.sanitized();
+        audio.set_volume(settings.volume)?;
+        audio.set_muted(settings.muted)?;
+        audio.set_speed(settings.speed)?;
+        audio.set_audio_dsp(0.0, &settings.equalizer)?;
+        let transport = Transport::new(&library, settings.shuffle, user_data.load_resume_state()?);
         Ok(Self {
             collection,
             history,
+            user_data,
+            media: Arc::new(NoMediaInspector),
             session: Mutex::new(Session {
                 library,
                 audio,
+                audio_settings: settings,
                 playing_root: None,
-                transport: Transport::default(),
+                transport,
                 revision: 0,
             }),
             scan_lock: Mutex::new(()),
+            enrichment_attempted: AtomicBool::new(false),
             drive,
             drive_action: Mutex::new(()),
             telemetry: Mutex::new(SyncTelemetry::default()),
             cancel: Arc::new(AtomicBool::new(false)),
             wake: (Mutex::new(SyncWake::default()), Condvar::new()),
         })
+    }
+
+    pub fn with_media_inspector(mut self, media: Arc<dyn MediaInspector>) -> Self {
+        self.media = media;
+        self
     }
 
     pub fn start_background_sync(
@@ -277,6 +552,7 @@ impl Service {
     }
 
     fn background_loop(&self, initial_delay: Duration, interval: Duration) {
+        self.enrich_cached_metadata();
         if self.wait_for_tick(initial_delay) {
             return;
         }
@@ -325,6 +601,7 @@ impl Service {
         if self.cancel.load(Ordering::Acquire) {
             return;
         }
+        self.enrich_cached_metadata();
         let Ok(drive) = self.drive() else {
             return;
         };
@@ -388,6 +665,17 @@ impl Service {
             Command::DriveCheck => {
                 self.nudge_background_sync();
                 Ok(Reply::Scheduled(true))
+            }
+            Command::DriveDownloads { offset, limit } => {
+                let limit = limit.unwrap_or(8);
+                if !(1..=200).contains(&limit) {
+                    return Err("Download page size must be between 1 and 200.".into());
+                }
+                Ok(Reply::DriveDownloads(
+                    self.drive()?
+                        .remote
+                        .downloads(offset.map(|n| n as usize), limit as usize),
+                ))
             }
             Command::DriveStatus => {
                 let drive = self.drive()?;
@@ -535,19 +823,34 @@ impl Service {
             Command::Refresh => self.reindex(None),
             Command::Library => Ok(Reply::Library(Arc::clone(&lock(&self.session)?.library))),
             Command::Revision => Ok(Reply::Revision(lock(&self.session)?.revision)),
-            Command::ListeningHistory { offset, limit } => self
-                .history
-                .history(offset.unwrap_or(0), limit.unwrap_or(50).clamp(1, 200))
-                .map(Reply::ListeningHistory),
             Command::State
             | Command::Play { .. }
+            | Command::PlayContext { .. }
+            | Command::PlayPlaylist { .. }
+            | Command::PlayLibraryQuery { .. }
+            | Command::QueuePlayItem { .. }
+            | Command::QueuePlayContextIndex { .. }
             | Command::Pause
             | Command::TogglePlayback
             | Command::Resume
+            | Command::ResumeLastPlayback
             | Command::Stop
             | Command::Next
             | Command::Previous
-            | Command::Seek { .. } => self.playback_command(command),
+            | Command::Seek { .. }
+            | Command::GetAudioSettings
+            | Command::SetVolume { .. }
+            | Command::SetMuted { .. }
+            | Command::SetPlaybackSpeed { .. }
+            | Command::SetRepeatMode { .. }
+            | Command::SetShuffle { .. }
+            | Command::SetReplayGain { .. }
+            | Command::SetEqualizer { .. }
+            | Command::SetAbLoop { .. }
+            | Command::ClearAbLoop
+            | Command::SetSleepTimer { .. }
+            | Command::CancelSleepTimer => self.playback_command(command),
+            other => self.catalog_command(other),
         }
     }
 
@@ -701,63 +1004,112 @@ impl Service {
         self.publish(library)
     }
 
+    fn enrich_cached_metadata(&self) {
+        if let Err(error) = self.enrich_cached_metadata_if_needed() {
+            eprintln!("FEOMS: {error}");
+        }
+    }
+
+    fn enrich_cached_metadata_if_needed(&self) -> Result<(), String> {
+        if self.enrichment_attempted.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let _scan = lock(&self.scan_lock)?;
+        if self.user_data.get_meta(METADATA_INDEX_KEY)?.as_deref() == Some(METADATA_INDEX_VERSION) {
+            return Ok(());
+        }
+        let previous = Arc::clone(&lock(&self.session)?.library);
+        if let Some(root) = &previous.folder {
+            let mut library = self.collection.scan(root)?;
+            let scanned_ids: std::collections::HashSet<_> = library
+                .tracks
+                .iter()
+                .map(|track| track.id.as_str())
+                .collect();
+            let preserved: Vec<_> = previous
+                .tracks
+                .iter()
+                .filter(|track| {
+                    !scanned_ids.contains(track.id.as_str())
+                        && self.collection.resolve(root, &track.id).is_ok()
+                })
+                .cloned()
+                .collect();
+            library.drive.clone_from(&previous.drive);
+            let incomplete = !preserved.is_empty();
+            if incomplete {
+                library.tracks.extend(preserved);
+                crate::search::sort_tracks_by_title(&mut library.tracks);
+            }
+            if library.tracks != previous.tracks
+                || library.skipped != previous.skipped
+                || library.drive != previous.drive
+                || library.folder != previous.folder
+            {
+                self.publish_index(library)?;
+            }
+            if !incomplete {
+                self.user_data
+                    .set_meta(METADATA_INDEX_KEY, METADATA_INDEX_VERSION)?;
+            }
+        }
+        Ok(())
+    }
+
     fn publish(&self, library: Library) -> Result<Reply, String> {
+        let reply = self.publish_index(library)?;
+        self.user_data
+            .set_meta(METADATA_INDEX_KEY, METADATA_INDEX_VERSION)?;
+        Ok(reply)
+    }
+
+    fn publish_index(&self, library: Library) -> Result<Reply, String> {
         // Persist index before mutating session or stopping playback so a failed save
         // leaves the previous library and playback intact.
         self.collection.save(&library)?;
 
         let mut session = lock(&self.session)?;
-        let (playback, finished) = session.sample_playback(false);
-        let current = finished.as_deref().or(playback.track_id.as_deref());
-        let mut keep_playback = true;
-        if let Some(current) = current {
-            let before = session.library.tracks.iter().find(|t| t.id == current);
-            let after = library.tracks.iter().find(|t| t.id == current);
-            let same_content = match (before, after) {
-                (Some(old_track), Some(new_track)) if old_track == new_track => {
-                    if session.library.folder == library.folder {
-                        session.library.drive.as_ref().map(|drive| &drive.id)
-                            == library.drive.as_ref().map(|drive| &drive.id)
-                    } else if let (
-                        Some(old_drive),
-                        Some(new_drive),
-                        Some(old_root),
-                        Some(new_root),
-                        Some(drive),
-                    ) = (
-                        &session.library.drive,
-                        &library.drive,
-                        &session.library.folder,
-                        &library.folder,
-                        &self.drive,
-                    ) {
-                        old_drive.id == new_drive.id
-                            && drive
-                                .remote
-                                .track_identity(old_root, current)
-                                .zip(drive.remote.track_identity(new_root, current))
-                                .is_some_and(|(a, b)| a == b)
-                    } else {
-                        false
-                    }
-                }
-                _ => false,
-            };
-            if !same_content {
-                keep_playback = false;
-                // The new index is already persisted on disk; keep the in-memory session
-                // consistent with disk even if stopping the audio backend reports an error.
-                let _ = session.stop_playback();
-                session.finish_listening();
-            }
-        }
-        session.library = Arc::new(library);
-        session.revision += 1;
-        if keep_playback {
-            self.advance_after_finish(&mut session, playback, finished);
-        }
-        self.checkpoint_playback(&mut session, Instant::now(), true);
+        self.reconcile_playback(
+            &mut session,
+            PlaybackEvent::Publish(library),
+            Instant::now(),
+        )?;
         Ok(Reply::Library(Arc::clone(&session.library)))
+    }
+
+    fn can_keep_playing(&self, library: &Library, next: &Library, current: &str) -> bool {
+        let before = library.tracks.iter().find(|t| t.id == current);
+        let after = next.tracks.iter().find(|t| t.id == current);
+        match (before, after) {
+            (Some(old_track), Some(new_track)) if old_track.same_audio_stream(new_track) => {
+                if library.folder == next.folder {
+                    library.drive.as_ref().map(|drive| &drive.id)
+                        == next.drive.as_ref().map(|drive| &drive.id)
+                } else if let (
+                    Some(old_drive),
+                    Some(new_drive),
+                    Some(old_root),
+                    Some(new_root),
+                    Some(drive),
+                ) = (
+                    &library.drive,
+                    &next.drive,
+                    &library.folder,
+                    &next.folder,
+                    &self.drive,
+                ) {
+                    old_drive.id == new_drive.id
+                        && drive
+                            .remote
+                            .track_identity(old_root, current)
+                            .zip(drive.remote.track_identity(new_root, current))
+                            .is_some_and(|(a, b)| a == b)
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
     }
 }
 
@@ -804,7 +1156,7 @@ mod tests {
                 track_id: Some(id.to_owned()),
                 phase: Phase::Playing,
                 position_secs: 1.5,
-                error: None,
+                ..Playback::default()
             };
             Ok(())
         }
@@ -974,7 +1326,169 @@ mod tests {
             bit_depth: Some(24),
             channels: Some(2),
             duration_secs: Some(120.0),
+            ..Track::default()
         }
+    }
+
+    #[test]
+    fn incomplete_metadata_enrichment_preserves_offline_tracks_and_retries() {
+        struct PartialScan {
+            saved: Arc<Mutex<Library>>,
+            scans: Arc<AtomicUsize>,
+        }
+
+        impl Collection for PartialScan {
+            fn load(&self) -> Result<Library, String> {
+                Ok(self.saved.lock().unwrap().clone())
+            }
+
+            fn scan(&self, folder: &Path) -> Result<Library, String> {
+                let mut tracks = vec![track("zhuk.flac", "Жук")];
+                let partial = self.scans.fetch_add(1, Ordering::Relaxed) == 0;
+                if !partial {
+                    tracks.insert(0, track("elka.flac", "Ёлка"));
+                    tracks[0].genre = Some("Ambient".into());
+                }
+                Ok(Library {
+                    folder: Some(folder.into()),
+                    tracks,
+                    skipped: usize::from(partial),
+                    ..Library::default()
+                })
+            }
+
+            fn save(&self, library: &Library) -> Result<(), String> {
+                *self.saved.lock().unwrap() = library.clone();
+                Ok(())
+            }
+
+            fn resolve(&self, folder: &Path, id: &str) -> Result<PathBuf, String> {
+                let path = folder.join(id);
+                if path.is_file() {
+                    Ok(path)
+                } else {
+                    Err("missing offline file".into())
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        for file in ["elka.flac", "zhuk.flac"] {
+            std::fs::write(dir.path().join(file), []).unwrap();
+        }
+        let drive = DriveFolder {
+            id: "drive-folder".into(),
+            name: "FEOMS".into(),
+            downloaded: 2,
+            reused: 0,
+            removed: 0,
+        };
+        let elka = track("elka.flac", "Ёлка");
+        let saved = Arc::new(Mutex::new(Library {
+            folder: Some(dir.path().into()),
+            drive: Some(drive.clone()),
+            tracks: vec![
+                track("zhuk.flac", "Жук"),
+                elka.clone(),
+                track("removed.flac", "Gone"),
+            ],
+            skipped: 0,
+        }));
+        let scans = Arc::new(AtomicUsize::new(0));
+        let user_data = Arc::new(InMemoryUserDataStore::default());
+        user_data.set_meta(METADATA_INDEX_KEY, "1").unwrap();
+        let start_service = || {
+            Service::with_stores(
+                Box::new(PartialScan {
+                    saved: saved.clone(),
+                    scans: scans.clone(),
+                }),
+                Box::new(FakeAudio::default()),
+                None,
+                Arc::new(playback::NoListeningStore),
+                user_data.clone(),
+            )
+            .unwrap()
+        };
+        let service = start_service();
+        service.enrich_cached_metadata_if_needed().unwrap();
+        let Reply::Library(library) = service.execute(Command::Library).unwrap() else {
+            panic!("expected library");
+        };
+        assert_eq!(library.tracks, [elka, track("zhuk.flac", "Жук")]);
+        assert_eq!(library.drive.as_ref().unwrap().id, drive.id);
+        assert_eq!(saved.lock().unwrap().tracks, library.tracks);
+        assert_eq!(
+            service
+                .user_data
+                .get_meta(METADATA_INDEX_KEY)
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+
+        drop(service);
+        let service = start_service();
+        service.enrich_cached_metadata_if_needed().unwrap();
+        let Reply::Library(library) = service.execute(Command::Library).unwrap() else {
+            panic!("expected library");
+        };
+        assert_eq!(library.tracks[0].genre.as_deref(), Some("Ambient"));
+        assert_eq!(library.tracks.len(), 2);
+        assert_eq!(
+            service
+                .user_data
+                .get_meta(METADATA_INDEX_KEY)
+                .unwrap()
+                .as_deref(),
+            Some(METADATA_INDEX_VERSION)
+        );
+    }
+
+    #[test]
+    fn unchanged_partial_metadata_enrichment_scans_once_without_republishing() {
+        let root = PathBuf::from("offline-cache");
+        let probed = track("a.flac", "A");
+        let unprobed = track("b.flac", "B");
+        let scans = Arc::new(AtomicUsize::new(0));
+        let service = Service::new(
+            Box::new(FakeCollection {
+                initial: Library {
+                    folder: Some(root.clone()),
+                    tracks: vec![probed.clone(), unprobed.clone()],
+                    ..Library::default()
+                },
+                scans: scans.clone(),
+                fail_save: Arc::new(AtomicBool::new(true)),
+                tracks_by_root: Arc::new(Mutex::new(HashMap::from([(root, vec![probed.clone()])]))),
+            }),
+            Box::new(FakeAudio::default()),
+            None,
+        )
+        .unwrap();
+        service.user_data.set_meta(METADATA_INDEX_KEY, "1").unwrap();
+
+        service.enrich_cached_metadata_if_needed().unwrap();
+        assert_eq!(scans.load(Ordering::Relaxed), 1);
+        service.run_background_tick();
+        service.run_background_tick();
+        assert_eq!(scans.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            service.execute(Command::Revision),
+            Ok(Reply::Revision(0))
+        ));
+        let Reply::Library(library) = service.execute(Command::Library).unwrap() else {
+            panic!("expected library");
+        };
+        assert_eq!(library.tracks, [probed, unprobed]);
+        assert_eq!(
+            service
+                .user_data
+                .get_meta(METADATA_INDEX_KEY)
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
     }
 
     #[test]
@@ -1101,7 +1615,14 @@ mod tests {
 
         // Start playing track A from g1.
         service
-            .execute(Command::Play { id: t1.id.clone() })
+            .user_data
+            .set_meta(METADATA_INDEX_KEY, METADATA_INDEX_VERSION)
+            .unwrap();
+        service
+            .execute(Command::Play {
+                id: t1.id.clone(),
+                expected_source_key: None,
+            })
             .unwrap();
 
         // 1. No-op background tick: should skip scan and keep revision == 0.
@@ -1232,6 +1753,10 @@ mod tests {
         .unwrap();
 
         // A background tick downloads into the dedicated Drive cache while the local folder stays active.
+        service
+            .user_data
+            .set_meta(METADATA_INDEX_KEY, METADATA_INDEX_VERSION)
+            .unwrap();
         service.run_background_tick();
         assert_eq!(scans.load(Ordering::SeqCst), 0);
         assert!(next_sync.lock().unwrap().is_none());
@@ -1279,7 +1804,7 @@ mod tests {
                     track_id: Some(id.to_owned()),
                     phase: Phase::Playing,
                     position_secs: 1.0,
-                    error: None,
+                    ..Playback::default()
                 };
                 Ok(())
             }
@@ -1349,7 +1874,16 @@ mod tests {
         )
         .unwrap();
 
-        service.execute(Command::Play { id: t1.id }).unwrap();
+        service
+            .user_data
+            .set_meta(METADATA_INDEX_KEY, METADATA_INDEX_VERSION)
+            .unwrap();
+        service
+            .execute(Command::Play {
+                id: t1.id,
+                expected_source_key: None,
+            })
+            .unwrap();
         service.run_background_tick();
         match service.execute(Command::Library).unwrap() {
             Reply::Library(lib) => {

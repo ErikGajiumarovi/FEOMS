@@ -1,16 +1,18 @@
-mod application;
-mod domain;
+pub mod application;
+pub mod domain;
 mod infrastructure;
 mod presentation;
+mod search;
 
 use application::{playback::PlaybackMonitor, BackgroundSync, Service};
-use infrastructure::{audio::AudioEngine, database::DeviceDatabase};
+use infrastructure::audio::AudioEngine;
+pub use infrastructure::database::DeviceDatabase;
 use presentation::{agent, desktop};
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 const INITIAL_SYNC_DELAY: Duration = Duration::from_secs(2);
 const BACKGROUND_SYNC_INTERVAL: Duration = Duration::from_secs(60);
@@ -41,22 +43,32 @@ pub fn run() {
             let auth: Arc<dyn application::drive::DriveAuth> = Arc::new(
                 infrastructure::mobile_auth::MobileAuth(app.handle().clone()),
             );
+            let window = app.handle().clone();
             let drive = application::drive::Drive {
                 remote: Box::new(infrastructure::drive::GoogleDrive::new(
                     dir.join("drive"),
                     auth.clone(),
+                    move |page| {
+                        let _ = window.emit_to("main", "drive-downloads-started", &page);
+                    },
                 )),
                 auth,
             };
             let database = DeviceDatabase::open(&dir).map_err(std::io::Error::other)?;
+            let media = Arc::new(infrastructure::media::PlatformMediaInspector::new(
+                database.profile_dir().to_path_buf(),
+                database.database_path(),
+            ));
             let service = Arc::new(
-                Service::with_history(
+                Service::with_stores(
                     Box::new(database.clone()),
                     Box::new(AudioEngine::new()),
                     Some(drive),
+                    Arc::new(database.clone()),
                     Arc::new(database),
                 )
-                .map_err(std::io::Error::other)?,
+                .map_err(std::io::Error::other)?
+                .with_media_inspector(media),
             );
             #[cfg(target_os = "macos")]
             let controls = presentation::macos_media::connect;
@@ -77,6 +89,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             desktop::choose_folder,
             desktop::choose_audio_files,
+            desktop::reveal_in_folder,
+            desktop::pick_m3u_file,
+            desktop::save_playlist_m3u,
+            desktop::save_history_export,
             desktop::agent_connection,
             desktop::execute
         ])

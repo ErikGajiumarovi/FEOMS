@@ -91,9 +91,7 @@ pub(super) fn scan(folder: &Path) -> Result<Library, String> {
             }
         }
     }
-    library
-        .tracks
-        .sort_by_cached_key(|t| (t.title.to_lowercase(), t.id.clone()));
+    crate::search::sort_tracks_by_title(&mut library.tracks);
     Ok(library)
 }
 
@@ -115,6 +113,27 @@ pub(super) fn resolve(folder: &Path, id: &str) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_sorts_titles_by_the_same_normalization_as_search() {
+        if Probe::discover().is_err() {
+            eprintln!("ffprobe with seekable stdin is needed for this test");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let wav = b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\
+                    \x80\x3e\0\0\x02\0\x10\0data\x02\0\0\0\0\0";
+        for name in ["Жук.wav", "Ёлка.wav"] {
+            fs::write(dir.path().join(name), wav).unwrap();
+        }
+        let library = super::scan(dir.path()).unwrap();
+        let titles: Vec<_> = library
+            .tracks
+            .iter()
+            .map(|track| track.title.as_str())
+            .collect();
+        assert_eq!(titles, ["Ёлка", "Жук"]);
+    }
 
     #[test]
     fn playback_resolves_only_files_inside_the_library() {

@@ -2,7 +2,7 @@ use crate::application::{
     playback::{MonitorEvent, PlaybackSnapshot},
     Command,
 };
-use crate::domain::{Phase, Track};
+use crate::domain::{Phase, Playback, Track};
 use block2::RcBlock;
 use objc2::{
     rc::{autoreleasepool, Retained},
@@ -29,27 +29,25 @@ pub fn connect(commands: Sender<MonitorEvent>) -> impl FnMut(PlaybackSnapshot) {
                 state.phase,
                 snapshot.library_revision,
                 snapshot.timeline_revision,
+                state.state_revision,
+                state.can_previous,
+                state.can_next,
             );
             if published == Some(key) {
                 return;
             }
-            let tracks = &snapshot.library.tracks;
-            let Some(index) = tracks
+            let Some(track) = snapshot
+                .library
+                .tracks
                 .iter()
-                .position(|t| Some(&t.id) == state.track_id.as_ref())
+                .find(|t| Some(&t.id) == state.track_id.as_ref())
             else {
                 active = None;
                 published = None;
                 return;
             };
             let media = active.get_or_insert_with(|| MediaSession::new(&commands));
-            media.update(
-                &tracks[index],
-                state.phase,
-                state.position_secs,
-                index > 0,
-                index + 1 < tracks.len(),
-            );
+            media.update(track, &state);
             published = Some(key);
         })
     }
@@ -111,8 +109,8 @@ impl MediaSession {
         }
     }
 
-    fn update(&self, track: &Track, phase: Phase, position: f64, previous: bool, next: bool) {
-        let playing = phase == Phase::Playing;
+    fn update(&self, track: &Track, state: &Playback) {
+        let playing = state.phase == Phase::Playing;
         // SAFETY: MediaPlayer defines these keys as NSStrings with string or numeric values.
         unsafe {
             let info = NSMutableDictionary::<NSString, AnyObject>::new();
@@ -135,14 +133,16 @@ impl MediaSession {
             );
             info.insert(
                 MPNowPlayingInfoPropertyElapsedPlaybackTime,
-                &NSNumber::numberWithDouble(position),
+                &NSNumber::numberWithDouble(state.position_secs),
             );
             info.insert(
                 MPNowPlayingInfoPropertyPlaybackRate,
-                &NSNumber::numberWithDouble(if playing { 1.0 } else { 0.0 }),
+                &NSNumber::numberWithDouble(if playing { state.speed } else { 0.0 }),
             );
-            self.center.previousTrackCommand().setEnabled(previous);
-            self.center.nextTrackCommand().setEnabled(next);
+            self.center
+                .previousTrackCommand()
+                .setEnabled(state.can_previous);
+            self.center.nextTrackCommand().setEnabled(state.can_next);
             self.center
                 .changePlaybackPositionCommand()
                 .setEnabled(track.duration_secs.is_some_and(|v| v > 0.0));
