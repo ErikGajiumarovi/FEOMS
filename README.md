@@ -1,54 +1,53 @@
-# FEOMS
+# FEOMS — Fuck Every Other Music Service
 
-**Fuck every other music service** — плеер для личной музыкальной коллекции на компьютере, Android и iOS. FEOMS получает оригиналы через Google Drive API v3 и воспроизводит их из собственного хранилища на устройстве. И человек, и его ИИ-агент управляют одним экземпляром плеера и видят одну медиатеку.
+FEOMS is a local-first music player for desktop, Android, and iOS. It syncs original audio files from Google Drive and plays from a private on-device cache. You and your AI agent can control the same player and browse the same library.
 
-## Сборка на компьютере
+## Desktop setup
 
-1. Установите Rust, Node.js с npm и системные зависимости для своей ОС по [инструкции Tauri 2](https://v2.tauri.app/start/prerequisites/).
-2. Установите библиотеку воспроизведения **libmpv** и утилиту **ffprobe** из FFmpeg. На macOS с Homebrew достаточно `brew install mpv ffmpeg`. На Debian/Ubuntu установите `libmpv2` и `ffmpeg`. На Windows 10 (1803 и новее) или Windows 11 добавьте каталоги с `ffprobe.exe`, `libmpv-2.dll` (или `mpv-2.dll`) и её зависимостями в `PATH`. Разрядность libmpv должна совпадать с разрядностью FEOMS. Нужна сборка ffprobe с протоколом чтения `fd` или `handle`. Список выводит `ffprobe -protocols`.
-3. В корне проекта выполните `npm ci`, затем `npm run dev`. Для сборки настольного приложения используйте `npm run build`. Для сборки только пакета macOS — `npm run build -- --bundles app`. Библиотека и утилита из шага 2 нужны также на машине, где будет запущен готовый плеер.
-На компьютере также можно открыть обычную локальную папку и обновлять её индекс. Существующий локальный индекс продолжает работать.
+1. Install Rust, Node.js, npm, and the [Tauri 2 prerequisites](https://v2.tauri.app/start/prerequisites/) for your platform.
+2. Install **libmpv** and **ffprobe**. On macOS, run `brew install mpv ffmpeg`. On Debian or Ubuntu, install `libmpv2` and `ffmpeg`. On Windows 10 (1803 or later) or Windows 11, add `ffprobe.exe` and `libmpv-2.dll` (or `mpv-2.dll`) and its dependencies to `PATH`. Match the library's architecture to FEOMS. Run `ffprobe -protocols` to confirm the build supports the `fd` or `handle` input protocol.
+3. From the repository root, run `npm ci` and `npm run dev`. Use `npm run build` to build the desktop application or `npm run build -- --bundles app` for just the macOS app bundle. Playback and indexing still require the audio dependencies at runtime.
 
-## Музыка из Google Drive
+On desktop, you can also select a local folder and refresh its index.
 
-Откройте Google Drive в плеере и подключите аккаунт. FEOMS создаёт (или переиспользует) выделенную папку **`FEOMS`** в корне Google Drive с правами чтения и записи (`https://www.googleapis.com/auth/drive`), а также позволяет выбрать любую другую папку для чтения. На компьютере оригиналы треков можно загружать прямо из FEOMS (кнопка «Добавить треки» или команда `drive_upload`), а на телефонах — добавлять их в папку `FEOMS` через Google Drive или с компьютера (прямой выбор локальных файлов для загрузки на Android/iOS пока не поддерживается); приложение найдёт и те, и другие.
+## Google Drive library
 
-FEOMS сохраняет исходные байты музыкальных файлов в постоянный локальный кеш в приватном каталоге приложения и запускает **фоновый процесс синхронизации**: приложение отслеживает расхождения с Google Drive (через Drive Changes API), докачивает только новые или изменённые треки, переиспользует неизменённые файлы без повторной загрузки и удаляет устаревшие поколения после атомарной публикации нового индекса. Воспроизведение неизменённого трека не прерывается при фоновом обновлении кеша. На телефонах фоновая сверка выполняется при запуске и возврате приложения на экран (полноценная синхронизация в полностью свёрнутом состоянии ОС требует отдельного нативного планировщика `BGAppRefreshTask` / `WorkManager`). После кеширования коллекция доступна без сети и без входа в Google. Отключение аккаунта сохраняет локальный кеш.
+Connect your account in FEOMS. The app creates or reuses a dedicated **FEOMS** folder at the root of Google Drive with read/write access. You can also select another Drive folder for reading. To upload originals, use **Add tracks** on desktop or the `drive_upload` command. From a phone, upload tracks to the FEOMS folder in Google Drive and sync them in the player.
 
-Идентификаторы треков учитывают аккаунт и ID файла Drive, поэтому одинаковые имена и переименования поддерживаются. При синхронизации FEOMS проверяет размер и доступную контрольную сумму или ревизию. Новая версия медиатеки становится активной после скачивания и построения индекса. При ошибке можно продолжать слушать предыдущую коллекцию. [Google Drive API v3](https://developers.google.com/workspace/drive/api/guides/manage-downloads)
+FEOMS uses the Drive Changes API to detect updates and downloads new or changed tracks. It verifies the size and available checksums or revisions, reuses unchanged files, and keeps the previous offline snapshot available until the new index is published. Track IDs are stable across renames and distinguish files with the same name. Downloaded music remains playable offline after disconnecting Google Drive. On phones, sync runs while FEOMS is active and checks for changes when the app returns to the foreground. [Google Drive API v3](https://developers.google.com/workspace/drive/api/guides/manage-downloads)
 
-### Однократная настройка Google Cloud для своей сборки
+### Google Cloud setup
 
-В проекте Google Cloud включите **Google Drive API**, настройте OAuth consent screen, добавьте тестовые аккаунты для режима Testing и зарегистрируйте клиент каждого используемого типа. Для чтения и записи в выделенную папку FEOMS запрашивает `https://www.googleapis.com/auth/drive`. Это restricted scope; в режиме Testing для личного использования (до 100 тестовых пользователей) настройка бесплатна и не требует привязки биллинга (refresh-токен действует 7 дней). Для публичного распространения применяются требования Google к проверке приложения. [Области доступа Google Drive](https://developers.google.com/workspace/drive/api/guides/api-specific-auth)
+Enable the **Google Drive API** in your Google Cloud project. Configure the OAuth consent screen, add test accounts if your project is in Testing mode, and register a client for each platform you use. FEOMS uses the restricted `https://www.googleapis.com/auth/drive` scope to read and write the dedicated folder. Google's verification requirements apply to public distribution. [Google Drive scopes](https://developers.google.com/workspace/drive/api/guides/api-specific-auth)
 
-| Платформа | Привязка OAuth-клиента к FEOMS |
+| Platform | Configure the client |
 | --- | --- |
-| Desktop | Создайте клиент **Desktop app**. Скачанный JSON с полем `installed` сохраните как `google-client.json` рядом с `agent.json` или задайте путь через `FEOMS_GOOGLE_CLIENT_CONFIG` при запуске. FEOMS открывает системный браузер, использует PKCE и принимает ответ на временном loopback-порту. |
-| Android | Создайте клиент **Android** с пакетом `app.feoms.player` и SHA-1 сертификата, которым подписана сборка. Для debug и release могут потребоваться разные клиенты. После регистрации собирайте с `ORG_GRADLE_PROJECT_feomsGoogleDriveConfigured=true`. Google Play services запрашивает согласие и выдаёт доступ приложению по пакету и подписи. |
-| iOS | Создайте клиент **iOS** с Bundle ID `app.feoms.player`. Укажите публичный client ID и его обратную URL-схему в `src-tauri/gen/apple/FEOMS.local.xcconfig` через `FEOMS_GOOGLE_IOS_CLIENT_ID` и `FEOMS_GOOGLE_IOS_REVERSED_CLIENT_ID`. Пересоберите приложение. |
+| Desktop | Create a **Desktop app** client. Save the downloaded JSON with the `installed` field as `google-client.json` beside `agent.json`, or set `FEOMS_GOOGLE_CLIENT_CONFIG` to its path. FEOMS uses browser consent, PKCE, and a loopback callback. |
+| Android | Create an **Android** client for `app.feoms.player` and the SHA-1 fingerprint of the build's signing certificate. Set `ORG_GRADLE_PROJECT_feomsGoogleDriveConfigured=true` when building. Google Play services handles consent. |
+| iOS | Create an **iOS** client for bundle ID `app.feoms.player`. In `src-tauri/gen/apple/FEOMS.local.xcconfig`, set `FEOMS_GOOGLE_IOS_CLIENT_ID` and `FEOMS_GOOGLE_IOS_REVERSED_CLIENT_ID`, then rebuild. |
 
-Google выдаёт разрешение только после согласия владельца аккаунта. Долгоживущий токен desktop хранится в приватном файле `google-token.json` (`0600` на Unix) рядом с `google-client.json` и `agent.json`, на iOS используется Keychain, на Android — Google Play services. При переходе со старой сборки desktop (где токен хранился в Keychain) потребуется однократное повторное подключение Google Drive с `google-client.json`; уже скачанный офлайн-кеш при этом остаётся доступен для воспроизведения. Агент приложения получает отдельный токен для локальных команд FEOMS. [Google OAuth для установленных приложений](https://developers.google.com/identity/protocols/oauth2/native-app) · [Авторизация на Android](https://developer.android.com/identity/authorization)
+On desktop, FEOMS stores the refresh token in `google-token.json` next to `agent.json` with mode `0600` on Unix. iOS uses Keychain and Android uses Google Play services. If you upgrade from a desktop build that used Keychain, reconnect Google Drive once. The existing offline cache remains available. Agent access uses a separate temporary token. [Installed app OAuth](https://developers.google.com/identity/protocols/oauth2/native-app) · [Android authorization](https://developer.android.com/identity/authorization)
 
-### Сборка на телефоны
+### Mobile builds
 
-Установите мобильные SDK по инструкции Tauri и выполните `npm ci` в корне репозитория. Нативные проекты уже находятся в `src-tauri/gen/`.
+Install the mobile SDKs from the [Tauri setup guide](https://v2.tauri.app/start/prerequisites/) and run `npm ci`. The native projects are in `src-tauri/gen/`.
 
-- **Android** — JDK 21, Android SDK/NDK, Android 8.0 (API 26) и новее. Для debug APK на arm64 выполните `npm run tauri -- android build --debug --apk --target aarch64 --ci`. Для входа в Google нужны Google Play services.
-- **iOS** — Xcode на macOS. Сборка для симулятора не требует пользовательского согласия Google. Для прямой сборки симулятора из корня проекта выполните `FEOMS_DIRECT_BUILD=1 xcodebuild -project src-tauri/gen/apple/feoms.xcodeproj -scheme feoms_iOS -configuration debug -sdk iphonesimulator -destination "generic/platform=iOS Simulator" build`. Для установки на физический iPhone настройте подпись приложения своей командой Apple.
+- **Android** uses JDK 21, the Android SDK and NDK, and Android 8.0 (API 26) or later. Build an arm64 debug APK with `npm run tauri -- android build --debug --apk --target aarch64 --ci`. Google sign-in requires Play services.
+- **iOS** requires Xcode on macOS. Build the simulator app with `FEOMS_DIRECT_BUILD=1 xcodebuild -project src-tauri/gen/apple/feoms.xcodeproj -scheme feoms_iOS -configuration debug -sdk iphonesimulator -destination "generic/platform=iOS Simulator" build`. Installing on an iPhone requires a build signed by your Apple development team.
 
-## Форматы и качество звука
+## Audio formats and quality
 
-Плеер распознаёт файлы по содержимому. Для музыкального файла с несколькими аудиодорожками выбирается первая. На компьютере набор читаемых форматов определяется установленными сборками FFmpeg и libmpv. На мобильных платформах в приложение встроены декодеры Symphonia и аудиовыход через Rodio/CPAL; набор поддерживаемых кодеков зависит от движка. FEOMS не создаёт промежуточную копию в формате с потерями. Итоговая частота на выходе зависит также от ОС, устройства и подключения.
+FEOMS detects formats from file contents and selects the first audio stream. Supported desktop formats depend on the FFmpeg and libmpv builds. Mobile uses Symphonia decoders and Rodio/CPAL for output. FEOMS plays originals without creating a lossy intermediate copy. The actual output sample rate depends on the device and OS.
 
-Параметры в медиатеке относятся к **исходному аудио**. Частота дискретизации измеряется в кГц, битрейт — в кбит/с. Для переменного битрейта значение может быть средним по треку. Плеер помечает знаком ≈ расчётный битрейт и средний битрейт MP3. На desktop, если в файле есть обложка и поток не сообщает битрейт, плеер рассчитывает его по объёму аудиопакетов и длительности записи. Плеер также показывает кодек, длительность, число каналов и доступную разрядность. Неизвестные параметры остаются без числового значения.
+The library shows the source codec, sample rate, bitrate, duration, channel count, and bit depth where available. The `≈` mark indicates an estimated bitrate, including the average shown for MP3. When a desktop stream with embedded artwork has no reported bitrate, FEOMS estimates it from the audio packets and stream duration.
 
-## Управление из агента
+## Agent control
 
-MCP даёт доступ к тому же плееру и медиатеке, что и окно FEOMS. Агент может читать параметры исходного аудио и состояние синхронизации, выбирать источник, управлять воспроизведением и выполнять доступные операции с Google Drive.
+MCP gives an agent access to the live player, cached library, and Google Drive operations.
 
-### Desktop через stdio
+### Desktop over stdio
 
-Добавьте `feoms-mcp` как локальный stdio-сервер в настройках MCP-клиента. В примере для macOS укажите абсолютный путь к своей сборке.
+Register `feoms-mcp` as a local stdio server in your MCP client. Use the absolute path to the helper in your desktop build. The macOS bundle path is shown below.
 
 ```json
 {
@@ -60,39 +59,39 @@ MCP даёт доступ к тому же плееру и медиатеке, �
 }
 ```
 
-На Linux и Windows укажите путь к `feoms-mcp` или `feoms-mcp.exe` из desktop-сборки. Список инструментов доступен сразу. Для команд и ресурсов откройте FEOMS. Адаптер перечитывает адрес и токен перед каждой командой, поэтому переживает перезапуск плеера. На macOS и Linux для отдельного профиля можно задать абсолютный путь в `FEOMS_DATA_DIR`.
+On Linux use `feoms-mcp` and on Windows use `feoms-mcp.exe`. The helper lists tools even when the player is closed. Open FEOMS to run tools and read resources. The helper refreshes connection details on each request. On macOS and Linux, you can point it at a different profile with an absolute `FEOMS_DATA_DIR`.
 
-Для подключения Google Drive, скачивания и загрузки коллекции настройте тайм-аут инструментов в MCP-клиенте. Адаптер ждёт ответ до часа. Значение `FEOMS_MCP_TIMEOUT_SECS` меняет этот предел в секундах. Если ответ пропал во время выполнения команды, сначала проверьте состояние плеера или синхронизации.
+Google Drive authorization, uploads, and sync may need a longer MCP client timeout. The helper allows one hour by default. Set `FEOMS_MCP_TIMEOUT_SECS` to change it. If a response is lost, check the app state before retrying.
 
-### Streamable HTTP на компьютере и телефоне
+### Streamable HTTP on desktop and mobile
 
-Откройте в FEOMS «Подключить ИИ-агента», затем «Показать адрес и токен». Укажите показанный адрес MCP и заголовок `Authorization: Bearer <token>` в клиенте с поддержкой Streamable HTTP. Сервер слушает `127.0.0.1`, поэтому клиент должен работать на устройстве с запущенным FEOMS. После перезапуска FEOMS обновите адрес и токен. На мобильных устройствах держите плеер открытым.
+Open the agent connection panel in FEOMS and reveal the address and token. Set that MCP address and `Authorization: Bearer <token>` in your client. The app listens on `127.0.0.1`, so the client must run on the same device. Refresh the connection details after restarting FEOMS. Keep the player in the foreground on mobile.
 
-HTTP поддерживает версии MCP `2025-11-25`, `2025-06-18` и `2025-03-26`. Клиент отправляет запросы на `/mcp` с `Content-Type: application/json` и `Accept: application/json, text/event-stream`. После инициализации современные клиенты передают согласованную версию в `MCP-Protocol-Version`. Сервер возвращает ответы JSON и принимает уведомления с пустым ответом `202`. Для desktop stdio также доступна версия `2024-11-05`.
+HTTP supports MCP `2025-11-25`, `2025-06-18`, and `2025-03-26`. Send requests to `/mcp` with `Content-Type: application/json` and `Accept: application/json, text/event-stream`. After initialization, current clients send the negotiated version in `MCP-Protocol-Version`. The server responds in JSON and acknowledges notifications with an empty `202`. Desktop stdio also supports `2024-11-05`.
 
-### Инструменты и ресурсы
+### Tools and resources
 
-| Задача | Инструменты MCP |
+| Area | MCP tools |
 | --- | --- |
-| Плеер | `get_playback_state`, `play_track`, `pause_playback`, `resume_playback`, `stop_playback` |
-| Медиатека | `get_library`, `get_library_revision`, `set_local_folder` (desktop), `refresh_library`, `is_mobile` |
+| Player | `get_playback_state`, `play_track`, `pause_playback`, `resume_playback`, `stop_playback` |
+| Library | `get_library`, `get_library_revision`, `set_local_folder` (desktop), `refresh_library`, `is_mobile` |
 | Google Drive | `get_drive_status`, `connect_google_drive`, `disconnect_google_drive`, `list_drive_folders`, `ensure_feoms_drive_folder`, `sync_drive`, `upload_tracks_to_drive` (desktop) |
 
-`get_library` ищет по названию и исполнителю через `query`. Для продолжения передайте `next_offset` как `offset`. Размер страницы задаётся через `limit` от 1 до 200, по умолчанию 50. Возьмите `id` трека из этой выдачи для вызова `play_track`. Загрузка файлов принимает абсолютные пути на устройстве FEOMS и возвращает результат для каждого файла и возможную ошибку последующей синхронизации.
+`get_library` searches titles and artists with `query`. Pass `next_offset` as `offset` to continue. Set `limit` from 1 to 200, with 50 as the default. Pass a track's `id` to `play_track`. Uploads take absolute paths on the FEOMS device and report per-file results plus any sync error.
 
-Ресурсы `feoms://state`, `feoms://library` и `feoms://drive/status` дают полные снимки в JSON.
+The resources `feoms://state`, `feoms://library`, and `feoms://drive/status` return full JSON snapshots.
 
 ### JSON API
 
-Прежний JSON API по адресу `url` продолжает работать. На компьютере `agent.json` содержит `url`, `mcp_url` и временный `token`.
+The desktop discovery file contains `url`, `mcp_url`, and the temporary `token`.
 
-| ОС | Файл |
+| OS | File |
 | --- | --- |
 | macOS | `~/Library/Application Support/app.feoms.player/agent.json` |
-| Linux | `$XDG_DATA_HOME/app.feoms.player/agent.json` (по умолчанию `~/.local/share/app.feoms.player/agent.json`) |
+| Linux | `$XDG_DATA_HOME/app.feoms.player/agent.json` (defaults to `~/.local/share/app.feoms.player/agent.json`) |
 | Windows | `%LOCALAPPDATA%\app.feoms.player\agent.json` |
 
-Отправьте JSON методом `POST` на значение поля `url` с заголовками `Authorization: Bearer <token>` и `Content-Type: application/json`. Перечитывайте файл подключения после перезапуска плеера. Пример чтения состояния на macOS с Python 3:
+For the original JSON API, POST to `url` with `Authorization: Bearer <token>` and `Content-Type: application/json`. Read the discovery file again after restarting the player. This Python example reads playback state on macOS.
 
 ```python
 import json
@@ -109,36 +108,34 @@ with urlopen(request) as response:
     print(json.load(response))
 ```
 
-| Команда | Результат |
+| Command | Result |
 | --- | --- |
-| `{"op":"drive_status"}` | Готовность OAuth, подключение, `needs_reconnect`, активная папка, папка записи `FEOMS`, состояние фоновой синхронизации (`syncing`, `last_synced_at`, `last_sync_error`). |
-| `{"op":"drive_connect"}` / `{"op":"drive_disconnect"}` | Запрос согласия через системный интерфейс / отключение аккаунта. |
-| `{"op":"drive_ensure_folder"}` | Находит или создаёт выделенную папку `FEOMS` в корне Google Drive и синхронизирует её (если не выбрана локальная папка). |
-| `{"op":"drive_upload","paths":["/abs/path/track.flac"]}` | Загружает локальные аудиофайлы (resumable upload) в выделенную папку `FEOMS` и обновляет локальный кеш. Возвращает отчёт по каждому файлу. |
-| `{"op":"drive_folders","parent":"root"}` | Список дочерних папок с ID и именами. Для следующего уровня передайте ID папки в `parent`. |
-| `{"op":"drive_sync","folder":"<folder_id>"}` | Синхронизировать выбранную папку с локальным кешем. Значение `null` синхронизирует активную папку (или создаёт/выбирает `FEOMS`, если папка ещё не выбрана). |
-| `{"op":"set_folder","path":"/absolute/path/to/music"}` | На desktop выбирает локальную папку, индексирует её и возвращает медиатеку. |
-| `{"op":"library"}` / `{"op":"refresh"}` | Читает сохранённую медиатеку / заново сканирует папку. Ответ содержит `folder`, `tracks` и число пропущенных файлов или недоступных записей `skipped`. |
-| `{"op":"revision"}` | Номер версии индекса в текущем сеансе. |
-| `{"op":"play","id":"…"}` | Играет трек из текущей медиатеки. Передайте `id` из ответа `library`. |
-| `{"op":"pause"}` / `{"op":"resume"}` / `{"op":"stop"}` | Управляет воспроизведением и возвращает его состояние. |
-| `{"op":"state"}` | Возвращает фазу, ID трека, позицию в секундах и возможную ошибку. |
+| `drive_status` | OAuth availability, connection, `needs_reconnect`, active and writable folder details, and sync status. |
+| `drive_connect` / `drive_disconnect` | Start system consent or disconnect the account. |
+| `drive_ensure_folder` | Find or create the dedicated FEOMS folder and sync it. |
+| `drive_upload` | Upload original audio from the absolute paths in `paths` and update the cache. |
+| `drive_folders` | List subfolders for a `parent` ID. Use `root` for My Drive. |
+| `drive_sync` | Sync the `folder` ID. Use `null` for the active Drive collection or the dedicated folder. |
+| `set_folder` | Select and index the absolute local `path` on desktop. |
+| `library` / `refresh` | Read the current index or rescan its source. |
+| `revision` | Read the index revision in the running process. |
+| `play` | Play a track by its `id`. |
+| `pause` / `resume` / `stop` | Control playback and return its state. |
+| `state` | Read playback phase, track ID, position, and any error. |
 
-## Архитектура
+## Architecture
 
-| Слой | Ответственность |
+| Layer | Responsibility |
 | --- | --- |
-| **Presentation** — `ui/` и `src-tauri/src/presentation/` | Окно Tauri, системный диалог выбора папки и локальный HTTP API. Оба интерфейса вызывают один сервис приложения. |
-| **Application** — `src-tauri/src/application/` | Команды, обновление медиатеки, согласование состояния и порты авторизации, Drive, локальной коллекции и воспроизведения. |
-| **Domain** — `src-tauri/src/domain.rs` | Трек, параметры записи, медиатека и состояние воспроизведения. |
-| **Infrastructure** — `src-tauri/src/infrastructure/` | Авторизация Google, Drive REST API, хранилище оригиналов и индекса, платформенные аудиоадаптеры. Нативная мобильная авторизация подключается через `src-tauri/plugins/drive-native/`. |
+| Presentation (`ui/`, `src-tauri/src/presentation/`) | Tauri window, system dialogs, local HTTP and MCP adapters. |
+| Application (`src-tauri/src/application/`) | Shared commands, library and playback state, and ports. |
+| Domain (`src-tauri/src/domain.rs`) | Tracks, source audio metadata, library, and playback state. |
+| Infrastructure (`src-tauri/src/infrastructure/`) | Google OAuth and Drive API, cache and index storage, and platform audio adapters. Native mobile authorization lives in `src-tauri/plugins/drive-native/`. |
 
-Адаптеры подключаются в `src-tauri/src/lib.rs`. Для проверки Rust-кода выполните `cargo test --manifest-path src-tauri/Cargo.toml`. Правила проекта собраны в [AGENTS.md](AGENTS.md).
+The application wires the adapters in `src-tauri/src/lib.rs`. See [Contributing](CONTRIBUTING.md) for tests, CI, and the release process.
 
-## Лицензия
+## License
 
-Автор FEOMS — Erik Gajiumarovi. Copyright © 2026 Erik Gajiumarovi.
+FEOMS was created by Erik Gajiumarovi. Copyright © 2026 Erik Gajiumarovi.
 
-Код FEOMS распространяется на условиях [GNU Affero General Public License v3.0](LICENSE), SPDX `AGPL-3.0-only`. Сторонние компоненты сохраняют свои лицензии.
-
-При распространении производной работы условия AGPL распространяются на всю работу. Пользователям, взаимодействующим с изменённой версией по сети, нужно предоставить доступ к её соответствующему исходному коду. Для самостоятельных программ, взаимодействующих с FEOMS через API или MCP, применимость copyleft зависит от того, образуют ли они с FEOMS единую производную работу. [Текст лицензии](LICENSE) · [Разъяснения GNU](https://www.gnu.org/licenses/gpl-faq.html#MereAggregation)
+FEOMS is licensed under the [GNU Affero General Public License v3.0](LICENSE), SPDX `AGPL-3.0-only`. Third-party components retain their own licenses. The AGPL applies to distributed derivative works as a whole and requires offering the corresponding source to users of modified versions they interact with over the network. For independent clients communicating over API or MCP, applicability depends on whether the integration forms a single derivative work. [GNU license FAQ](https://www.gnu.org/licenses/gpl-faq.html#MereAggregation)

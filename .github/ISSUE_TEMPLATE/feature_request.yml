@@ -1,0 +1,17 @@
+name: Feature request
+description: Propose an improvement to FEOMS.
+body:
+  - type: textarea
+    id: task
+    attributes:
+      label: Listener task
+      description: What are you trying to do, and what gets in the way?
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Proposed behavior
+      description: Describe what you would expect in the player and through the agent interface, if applicable.
+    validations:
+      required: true

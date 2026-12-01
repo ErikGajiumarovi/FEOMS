@@ -1,0 +1,146 @@
+name: Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate release source
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify that a version tag points to a tested main commit
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(jq -er .version src-tauri/tauri.conf.json)
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]] || ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo "::error::Tag v$version must point to a commit in main."
+            exit 1
+          fi
+          successful_runs=$(gh run list --workflow ci.yml --branch main --event push \
+            --commit "$(git rev-parse HEAD)" --status success --limit 1 --json databaseId)
+          if [[ $(jq length <<< "$successful_runs") == 0 ]]; then
+            echo "::error::The tagged commit needs a successful CI run on main. Retry after CI passes."
+            exit 1
+          fi
+
+  package:
+    name: Package (${{ matrix.asset }})
+    needs: validate
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            asset: linux-x64
+          - runner: macos-26
+            asset: macos-arm64
+          - runner: windows-2025
+            asset: windows-x64
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      - name: Install stable Rust
+        run: rustup update stable --no-self-update
+      - name: Install frontend build dependencies
+        run: npm ci
+
+      - name: Build Linux Debian package
+        if: runner.os == 'Linux'
+        run: |
+          npm run build -- --bundles deb -- --locked
+          mkdir -p dist
+          cp src-tauri/target/release/bundle/deb/*.deb dist/FEOMS-linux-x64.deb
+          dpkg-deb --contents dist/FEOMS-linux-x64.deb > package-contents.txt
+          grep -E '/usr/bin/feoms$' package-contents.txt
+          grep -E '/usr/bin/feoms-mcp$' package-contents.txt
+
+      - name: Archive macOS application
+        if: runner.os == 'macOS'
+        run: |
+          npm run build -- --bundles app -- --locked
+          app=src-tauri/target/release/bundle/macos/FEOMS.app
+          test -x "$app/Contents/MacOS/feoms"
+          test -x "$app/Contents/MacOS/feoms-mcp"
+          codesign --force --deep --sign - --options=0 "$app"
+          codesign --verify --deep --strict "$app"
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent "$app" dist/FEOMS-macos-arm64.zip
+
+      - name: Archive Windows executables
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          npm run build -- --no-bundle -- --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = 'src-tauri/target/release/feoms.exe', 'src-tauri/target/release/feoms-mcp.exe'
+          New-Item -ItemType Directory dist
+          Compress-Archive -LiteralPath $exe -DestinationPath dist/FEOMS-windows-x64.zip
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: FEOMS-${{ matrix.asset }}
+          path: dist/FEOMS-*
+          if-no-files-found: error
+
+  draft:
+    name: Create GitHub release draft
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create a draft with packages and checksums
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        working-directory: dist
+        run: |
+          sha256sum FEOMS-linux-x64.deb FEOMS-macos-arm64.zip FEOMS-windows-x64.zip > SHA256SUMS
+          cat > release-notes.md <<'NOTES'
+          ## Desktop packages
+
+          Install libmpv and an FFmpeg build with ffprobe and the fd or handle input protocol before running FEOMS. See the README for platform-specific setup.
+
+          The macOS bundle uses local signing and is not notarized. The Windows archive contains unsigned portable executables. The packages include the feoms-mcp stdio helper.
+          NOTES
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes \
+            --title "FEOMS $GITHUB_REF_NAME" --notes-file release-notes.md \
+            FEOMS-linux-x64.deb FEOMS-macos-arm64.zip FEOMS-windows-x64.zip SHA256SUMS

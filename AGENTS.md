@@ -1,11 +1,11 @@
-# Работа над FEOMS
+# Working on FEOMS
 
-- Сохраняй интерфейс простым. Для новой функции определи, какую задачу слушателя она решает.
-- Читай данные медиатеки и воспроизводи музыку из локального кеша на устройстве. Google Drive пользователя служит основным хранилищем коллекции: FEOMS имеет выделенную папку с правами чтения и записи (загрузка оригиналов) и поддерживает фоновую синхронизацию расхождений с локальным кешем. Проверяй, что сохранённый трек можно найти и воспроизвести при отключённой сети.
-- Для каждой возможности в пользовательском интерфейсе предусматривай равный доступ для ИИ-агента пользователя через MCP или другой программный интерфейс. Это касается и действий, и чтения состояния. Проверяй один и тот же сценарий обоими способами. Например, после паузы, поставленной агентом, плеер должен показывать паузу, а после возобновления через интерфейс агент должен видеть, что воспроизведение продолжилось.
-- Применяй `$bmw` там, где уместна независимая проверка плана или результата.
-- Когда пользователь просит использовать его браузер, работай с Helium через расширение ChatGPT.
-- Используй Tauri и Rust. Представление вызывает сценарии application, которые работают с типами domain и портами. Адаптеры файловой системы, анализа аудио и воспроизведения находятся в infrastructure. Связывай реализации портов в точке сборки приложения.
-- Показывай параметры исходной аудиодорожки и явно помечай оценки битрейта. Для изменений воспроизведения проверяй как минимум MP3 и lossless-файл повышенной частоты.
-- Основной источник FEOMS — официальный Google Drive API v3. Скачивай оригиналы в постоянный приватный каталог приложения. Смена версии должна сохранять предыдущую офлайн-коллекцию до успешной публикации новой. Локальная папка на desktop — дополнительный источник.
-- Учитывай Android и iOS при изменении синхронизации, авторизации и воспроизведения. На мобильных устройствах используй встроенные декодеры. Проверяй холодный запуск с уже скачанной музыкой отдельно от пользовательского согласия Google.
+- Keep the interface simple. Identify the listener task a new feature supports.
+- Read the library and play music from the device's local cache. The user's Google Drive is the main collection store. FEOMS uses a dedicated read/write folder for original uploads and reconciles changes with the local cache in the background. Verify that a saved track can be found and played with networking disabled.
+- Give the user's AI agent the same access to actions and state as the user interface, through MCP or another programmatic interface. Verify the same scenario through both interfaces. After an agent pauses a track, the player must show it as paused. When playback resumes in the UI, the agent must see that it resumed.
+- Use `$bmw` where an independent review of the plan or result is appropriate.
+- When the user asks to use their browser, use Helium through the ChatGPT extension.
+- Use Tauri and Rust. The presentation layer calls application use cases, which use domain types and ports. Filesystem, audio analysis, and playback adapters belong in infrastructure. Wire the adapters at the application entry point.
+- Show the original audio stream's properties and clearly label bitrate estimates. For playback changes, test at least one MP3 and one high-sample-rate lossless file.
+- Use the official Google Drive API v3 as the primary source. Download originals to persistent private application storage. Keep the previous offline collection available until the new snapshot is successfully published. A local folder is an additional source on desktop.
+- Consider Android and iOS when changing sync, authorization, or playback. Use built-in decoders on mobile. Test a cold start with downloaded music separately from Google consent.
