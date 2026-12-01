@@ -1,0 +1,7 @@
+xcuserdata/
+build/
+Externals/
+Pods/
+Podfile.lock
+feoms.xcworkspace/
+FEOMS.local.xcconfig

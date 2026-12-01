@@ -1,0 +1,13 @@
+/node_modules/
+/src-tauri/target/
+/src-tauri/gen/schemas/
+.DS_Store
+/src-tauri/plugins/drive-native/.tauri/
+/src-tauri/plugins/drive-native/android/.tauri/
+/src-tauri/plugins/drive-native/permissions/schemas/
+
+# Local OAuth and agent credentials
+google-client.json
+google-token.json
+client_secret_*.json
+agent.json

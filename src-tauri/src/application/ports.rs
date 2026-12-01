@@ -1,0 +1,17 @@
+use crate::domain::{Library, Playback};
+use std::path::{Path, PathBuf};
+
+pub trait Audio: Send {
+    fn play(&mut self, id: &str, path: &Path) -> Result<(), String>;
+    fn pause(&mut self) -> Result<(), String>;
+    fn resume(&mut self) -> Result<(), String>;
+    fn stop(&mut self) -> Result<(), String>;
+    fn state(&mut self) -> Playback;
+}
+
+pub trait Collection: Send + Sync {
+    fn load(&self) -> Result<Library, String>;
+    fn scan(&self, folder: &Path) -> Result<Library, String>;
+    fn save(&self, library: &Library) -> Result<(), String>;
+    fn resolve(&self, folder: &Path, id: &str) -> Result<PathBuf, String>;
+}

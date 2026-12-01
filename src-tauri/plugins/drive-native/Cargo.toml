@@ -1,0 +1,14 @@
+[package]
+name = "tauri-plugin-drive-native"
+version = "0.1.0"
+edition = "2021"
+authors = ["Erik Gajiumarovi"]
+license = "AGPL-3.0-only"
+links = "tauri-plugin-drive-native"
+
+[dependencies]
+tauri = "2"
+serde = "1"
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }

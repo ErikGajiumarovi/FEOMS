@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <device-transfer>
+        <exclude domain="root" path="drive" />
+        <exclude domain="root" path="agent.json" />
+        <exclude domain="sharedpref" path="feoms-drive.xml" />
+    </device-transfer>
+</data-extraction-rules>

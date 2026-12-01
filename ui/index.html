@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="color-scheme" content="light dark">
+    <title>FEOMS — Медиатека</title>
+    <link rel="stylesheet" href="./styles.css">
+    <script src="./app.js" defer></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="shell topbar-inner">
+        <div class="wordmark">FEOMS<span aria-hidden="true">.</span></div>
+      </div>
+    </header>
+
+    <main class="shell main">
+      <div class="masthead">
+        <h1>Медиатека</h1>
+        <p class="folder-line">
+          <span class="icon icon-folder" aria-hidden="true"></span>
+          <span id="folder">Загрузка медиатеки…</span>
+        </p>
+      </div>
+
+      <section class="music-source" aria-labelledby="drive-heading">
+        <div class="drive-card">
+          <div class="drive-info">
+            <h2 id="drive-heading">Google Drive</h2>
+            <p class="drive-caption" id="drive-caption">Проверяем подключение…</p>
+            <p class="source-status" id="drive-status" role="status" hidden></p>
+          </div>
+          <div class="source-actions">
+            <button class="button button-primary" id="drive-connect" type="button" aria-disabled="true" hidden>Подключить Google Drive</button>
+            <button class="button button-primary" id="drive-upload" type="button" aria-disabled="true" hidden>Добавить треки</button>
+            <button class="button button-quiet" id="drive-use-feoms" type="button" aria-disabled="true" hidden>Папка FEOMS</button>
+            <button class="button button-quiet" id="drive-sync" type="button" aria-disabled="true" hidden>Синхронизировать</button>
+            <button class="button button-quiet" id="drive-browse" type="button" aria-disabled="true" hidden>
+              <span class="icon icon-folder" aria-hidden="true"></span><span id="drive-browse-label">Выбрать папку</span>
+            </button>
+            <button class="text-button" id="drive-disconnect" type="button" aria-disabled="true" hidden>Отключить</button>
+          </div>
+        </div>
+        <div class="source-options">
+          <details id="local-options" hidden>
+            <summary>Локальная папка</summary>
+            <div class="source-actions source-option-content">
+              <button class="button button-quiet" id="choose" type="button" aria-disabled="true">
+                <span class="icon icon-folder" aria-hidden="true"></span><span id="choose-label">Выбрать папку</span>
+              </button>
+              <button class="button button-quiet" id="refresh" type="button" aria-disabled="true" hidden>
+                <span class="icon icon-refresh" aria-hidden="true">⟳</span><span id="refresh-label">Пересканировать</span>
+              </button>
+            </div>
+          </details>
+          <details id="agent-options" hidden>
+            <summary>Подключить ИИ-агента</summary>
+            <div class="source-option-content">
+              <p class="option-caption">Для агента на этом устройстве. Подключение работает, пока FEOMS открыт на экране.</p>
+              <button class="button button-quiet" id="agent-reveal" type="button" aria-controls="agent-connection" aria-expanded="false">Показать адрес и токен</button>
+              <p class="source-status" id="agent-status" role="status" hidden></p>
+              <dl class="connection" id="agent-connection" hidden>
+                <div><dt>Адрес MCP</dt><dd><code id="agent-url"></code></dd></div>
+                <div><dt>Токен Bearer</dt><dd><code id="agent-token"></code></dd></div>
+              </dl>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <div class="workspace">
+        <section class="player" id="player" aria-labelledby="player-heading">
+          <div class="player-header">
+            <h2 id="player-heading">Плеер</h2>
+            <span class="phase" id="phase">Загрузка…</span>
+          </div>
+          <div class="now-playing">
+            <div class="record" aria-hidden="true"><span></span></div>
+            <div class="now-playing-text">
+              <p class="now-playing-title" id="now-title">—</p>
+              <p class="now-playing-artist" id="now-artist" hidden></p>
+            </div>
+          </div>
+          <div class="player-progress">
+            <progress id="progress" aria-label="Ход воспроизведения" max="1" value="0" hidden></progress>
+            <div class="progress-placeholder" id="progress-placeholder" aria-hidden="true"></div>
+            <div class="player-times"><span id="position">0:00</span><span id="duration">—</span></div>
+          </div>
+          <div class="transport">
+            <button class="button button-accent" id="toggle" type="button" aria-disabled="true">
+              <span class="icon icon-play" id="toggle-icon" aria-hidden="true"></span><span id="toggle-label">Играть</span>
+            </button>
+            <button class="button button-player" id="stop" type="button" aria-disabled="true">
+              <span class="icon icon-stop" aria-hidden="true"></span>Стоп
+            </button>
+          </div>
+          <p class="player-error" id="playback-error" role="status" hidden></p>
+          <dl class="source" id="source" aria-label="Параметры аудио" hidden></dl>
+        </section>
+
+        <section class="library" aria-labelledby="library-heading">
+          <div class="library-header">
+            <h2 id="library-heading" tabindex="-1">Треки</h2>
+            <div class="library-summary">
+              <span id="track-count" hidden></span>
+              <span id="skipped-count" hidden></span>
+            </div>
+          </div>
+          <p class="library-error" id="library-error" role="status" hidden></p>
+          <div class="empty" id="library-empty">
+            <p class="empty-title" id="empty-title">Загружаем медиатеку</p>
+            <p class="empty-detail" id="empty-detail" hidden></p>
+          </div>
+          <div class="track-grid column-labels" id="column-labels" aria-hidden="true" hidden>
+            <span></span><span>Название</span><span>Формат</span><span class="column-time">Время</span>
+          </div>
+          <ul class="tracks" id="tracks" aria-label="Треки медиатеки" role="list" hidden></ul>
+        </section>
+      </div>
+      <div class="sr-only" id="announcement" role="status" aria-atomic="true"></div>
+      <div class="sr-only" id="playback-announcement" role="status" aria-atomic="true"></div>
+    </main>
+
+    <dialog class="drive-dialog" id="drive-dialog" role="dialog" aria-modal="true" aria-labelledby="drive-dialog-heading">
+      <div class="dialog-header">
+        <h2 id="drive-dialog-heading" tabindex="-1" autofocus>Выберите папку</h2>
+        <button class="button button-quiet" id="drive-close" type="button">Закрыть</button>
+      </div>
+      <div class="dialog-location">
+        <button class="text-button" id="drive-back" type="button" hidden>← Назад</button>
+        <p id="drive-path"></p>
+      </div>
+      <div id="drive-picker">
+        <p class="source-status" id="drive-folder-status" role="status" hidden></p>
+        <button class="button button-quiet" id="drive-retry" type="button" hidden>Повторить</button>
+        <ul class="drive-folders" id="drive-folders" aria-label="Папки Google Drive"></ul>
+        <div class="dialog-actions">
+          <button class="button button-primary" id="drive-select" type="button" aria-disabled="true">Выбрать эту папку</button>
+        </div>
+      </div>
+      <div id="drive-confirmation" hidden>
+        <p class="confirm-caption" id="drive-confirm-caption"></p>
+        <div class="dialog-actions">
+          <button class="button button-primary" id="drive-confirm" type="button" aria-disabled="true">Скачать музыку</button>
+        </div>
+      </div>
+    </dialog>
+  </body>
+</html>

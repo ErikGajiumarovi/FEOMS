@@ -1,0 +1,15 @@
+{
+  "name": "feoms",
+  "version": "0.1.0",
+  "private": true,
+  "author": "Erik Gajiumarovi",
+  "license": "AGPL-3.0-only",
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2"
+  }
+}
