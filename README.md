@@ -2,6 +2,33 @@
 
 FEOMS is a local-first music player for desktop, Android, and iOS. It syncs original audio files from Google Drive and plays from a private on-device cache. You and your AI agent can control the same player and browse the same library.
 
+## Install on macOS
+
+### Homebrew
+
+On Apple silicon, install FEOMS and its playback dependencies through the FEOMS tap:
+
+```sh
+brew install --cask erikgajiumarovi/feoms/feoms
+```
+
+Quit FEOMS before updating. Run `brew update` and then `brew upgrade --cask erikgajiumarovi/feoms/feoms` to update the Homebrew installation.
+
+### GitHub Releases
+
+On Apple silicon, install the playback dependencies with `brew install mpv ffmpeg`. Once a stable [GitHub release](https://github.com/ErikGajiumarovi/FEOMS/releases) includes the installer, run:
+
+```sh
+(
+  feoms_installer=$(mktemp) || exit
+  trap 'rm -f "$feoms_installer"' EXIT
+  curl -fsSLo "$feoms_installer" https://github.com/ErikGajiumarovi/FEOMS/releases/latest/download/install-feoms.sh &&
+    /bin/bash "$feoms_installer"
+)
+```
+
+The installer verifies the release archive and installs `FEOMS.app` in `~/Applications`. Quit FEOMS and run the same command to update that copy. Your library, listening history, and settings stay in application storage. The macOS bundle uses ad hoc signing and has no Apple notarization.
+
 ## Desktop setup
 
 1. Install Rust, Node.js, npm, and the [Tauri 2 prerequisites](https://v2.tauri.app/start/prerequisites/) for your platform.

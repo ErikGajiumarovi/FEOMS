@@ -110,6 +110,8 @@ jobs:
           codesign --verify --deep --strict "$app"
           mkdir -p dist
           ditto -c -k --sequesterRsrc --keepParent "$app" dist/FEOMS-macos-arm64.zip
+          bash -n scripts/install-macos.sh
+          cp scripts/install-macos.sh dist/install-feoms.sh
 
       - name: Archive Windows executables
         if: runner.os == 'Windows'
@@ -124,7 +126,7 @@ jobs:
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: FEOMS-${{ matrix.asset }}
-          path: dist/FEOMS-*
+          path: dist/
           if-no-files-found: error
 
   draft:
@@ -145,14 +147,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         working-directory: dist
         run: |
-          sha256sum FEOMS-linux-x64.deb FEOMS-macos-arm64.zip FEOMS-windows-x64.zip > SHA256SUMS
+          sha256sum FEOMS-linux-x64.deb FEOMS-macos-arm64.zip FEOMS-windows-x64.zip install-feoms.sh > SHA256SUMS
           cat > release-notes.md <<'NOTES'
           ## Desktop packages
 
           Install libmpv and an FFmpeg build with ffprobe and the fd or handle input protocol before running FEOMS. See the README for platform-specific setup.
 
+          On Apple silicon, use the [terminal installation steps](https://github.com/ErikGajiumarovi/FEOMS#install-on-macos) to install or update FEOMS with the attached installer.
+
           The macOS bundle uses local signing and is not notarized. The Windows archive contains unsigned portable executables. The packages include the feoms-mcp stdio helper.
           NOTES
           gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes \
             --title "FEOMS $GITHUB_REF_NAME" --notes-file release-notes.md \
-            FEOMS-linux-x64.deb FEOMS-macos-arm64.zip FEOMS-windows-x64.zip SHA256SUMS
+            FEOMS-linux-x64.deb FEOMS-macos-arm64.zip FEOMS-windows-x64.zip install-feoms.sh SHA256SUMS
