@@ -14,33 +14,81 @@ pub fn supports(version: &str, stdio: bool) -> bool {
 enum Argument {
     Text,
     Integer { min: u64, max: u64 },
+    SignedInteger,
+    Seconds,
+    Float { min: f64, max: f64 },
+    Boolean,
     Paths,
+    Enum(&'static [&'static str]),
+    FloatArray { len: usize, min: f64, max: f64 },
 }
 
 impl Argument {
     fn schema(self) -> Value {
         match self {
             Self::Text => json!({"type": "string"}),
+            Self::Float { min, max } => json!({"type": "number", "minimum": min, "maximum": max}),
+            Self::Boolean => json!({"type": "boolean"}),
+            Self::Seconds => json!({"type":"number", "minimum":0}),
             Self::Integer { min, max } => {
                 json!({"type": "integer", "minimum": min, "maximum": max})
             }
+            Self::SignedInteger => json!({
+                "type": "integer", "minimum": i32::MIN, "maximum": i32::MAX
+            }),
             Self::Paths => json!({"type": "array", "items": {"type": "string"}, "minItems": 1}),
+            Self::Enum(choices) => json!({"type": "string", "enum": choices}),
+            Self::FloatArray { len, min, max } => json!({
+                "type": "array", "minItems": len, "maxItems": len,
+                "items": Self::Float { min, max }.schema()
+            }),
         }
     }
 
     fn normalize(self, field: &str, value: &Value) -> Result<Value, String> {
         match self {
+            Self::Float { min, max }
+                if value.as_f64().is_some_and(|n| (min..=max).contains(&n)) =>
+            {
+                Ok(value.clone())
+            }
+            Self::Float { min, max } => {
+                Err(format!("{field} must be a number from {min} to {max}"))
+            }
+            Self::Boolean if value.is_boolean() => Ok(value.clone()),
+            Self::Boolean => Err(format!("{field} must be a boolean")),
             Self::Text if value.is_string() => Ok(value.clone()),
             Self::Text => Err(format!("{field} must be a string")),
+            Self::Seconds if value.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0) => {
+                Ok(value.clone())
+            }
+            Self::Seconds => Err(format!(
+                "{field} must be a non-negative position in seconds"
+            )),
             Self::Integer { min, max } => {
+                if let Some(value) = value.as_u64() {
+                    return if (min..=max).contains(&value) {
+                        Ok(json!(value))
+                    } else {
+                        Err(format!("{field} must be an integer from {min} to {max}"))
+                    };
+                }
                 // JSON Schema treats mathematically integral values such as 1.0 as integers.
-                // All supported bounds fit within the exactly representable integer range of f64.
                 let value = value
                     .as_f64()
-                    .filter(|n| n.fract() == 0.0 && (*n >= min as f64) && (*n <= max as f64))
+                    .filter(|n| n.fract() == 0.0 && *n >= 0.0 && *n < u64::MAX as f64)
+                    .map(|n| n as u64)
+                    .filter(|n| (min..=max).contains(n))
                     .ok_or_else(|| format!("{field} must be an integer from {min} to {max}"))?;
-                Ok(json!(value as u64))
+                Ok(json!(value))
             }
+            Self::SignedInteger => value
+                .as_f64()
+                .filter(|n| {
+                    n.fract() == 0.0 && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(n)
+                })
+                .map(|n| json!(n as i32))
+                .ok_or_else(|| format!("{field} must be a signed 32-bit integer")),
             Self::Paths
                 if value.as_array().is_some_and(|paths| {
                     !paths.is_empty() && paths.iter().all(Value::is_string)
@@ -48,8 +96,23 @@ impl Argument {
             {
                 Ok(value.clone())
             }
-            Self::Paths => Err(format!(
-                "{field} must contain at least one path, as an array of strings"
+            Self::Paths => Err(format!("{field} must be a non-empty array of strings")),
+            Self::Enum(choices) if value.as_str().is_some_and(|text| choices.contains(&text)) => {
+                Ok(value.clone())
+            }
+            Self::Enum(choices) => Err(format!("{field} must be one of: {}", choices.join(", "))),
+            Self::FloatArray { len, min, max }
+                if value.as_array().is_some_and(|values| {
+                    values.len() == len
+                        && values
+                            .iter()
+                            .all(|value| value.as_f64().is_some_and(|n| (min..=max).contains(&n)))
+                }) =>
+            {
+                Ok(value.clone())
+            }
+            Self::FloatArray { len, min, max } => Err(format!(
+                "{field} must contain exactly {len} numbers from {min} to {max}"
             )),
         }
     }
@@ -73,25 +136,142 @@ struct Tool {
     effect: ToolEffect,
 }
 
-use Argument::{Integer, Paths, Text};
+use Argument::{Boolean, Enum, Float, FloatArray, Integer, Paths, Seconds, SignedInteger, Text};
 use ToolEffect::{Drive, Local, ReadDrive, ReadLocal};
+
+const INDEX: Argument = Integer {
+    min: 0,
+    max: u32::MAX as u64,
+};
+const PAGE_SIZE: Argument = Integer { min: 1, max: 200 };
+const REVISION: Argument = Integer {
+    min: 0,
+    max: u64::MAX,
+};
+const LIBRARY_SORT_BY: Argument = Enum(&[
+    "title",
+    "artist",
+    "album",
+    "duration",
+    "quality",
+    "recently_played",
+    "most_played",
+]);
 
 const TOOLS: &[Tool] = &[
     tool("is_mobile", "is_mobile", "Check whether FEOMS is running on Android or iOS.", &[], ReadLocal),
-    tool("get_playback_state", "state", "Read the live player phase, track ID and position in seconds.", &[], ReadLocal),
-    tool("play_track", "play", "Play a track by the ID returned in get_library.", &[("id", Text, true)], Local),
+    tool("get_playback_state", "state", "Read the live player phase, track ID, source position, volume and mute state.", &[], ReadLocal),
+    tool("play_track", "play", "Play a track by the ID returned in get_library. Pass expected_source_key to verify the track belongs to the same library source.", &[
+        ("id", Text, true), ("expected_source_key", Text, false),
+    ], Local),
     tool("pause_playback", "pause", "Pause playback.", &[], Local),
     tool("resume_playback", "resume", "Resume paused playback.", &[], Local),
     tool("stop_playback", "stop", "Stop playback.", &[], Local),
-    tool("get_library", "library", "Read cached tracks with source audio metadata. Search titles and artists (case-insensitive) and page the matches. Default page size is 50.", &[
-        ("query", Text, false),
-        ("offset", Integer { min: 0, max: u32::MAX as u64 }, false),
-        ("limit", Integer { min: 1, max: 200 }, false),
+    tool("next_track", "next", "Play the next queued track or advance in the active playback context.", &[], Local),
+    tool("previous_track", "previous", "Go back through playback in the active context.", &[], Local),
+    tool("seek_playback", "seek", "Move within the current track, keeping its play or pause state.", &[("position_secs", Seconds, true)], Local),
+    tool("set_volume", "set_volume", "Set player volume from 0 to 1 and return playback state.", &[("volume", Float { min: 0.0, max: 1.0 }, true)], Local),
+    tool("set_muted", "set_muted", "Set whether player output is muted and return playback state.", &[("muted", Boolean, true)], Local),
+    tool("set_playback_speed", "set_playback_speed", "Set playback speed from 0.5× to 2×. Positions remain in source seconds.", &[("speed", Float { min: 0.5, max: 2.0 }, true)], Local),
+    tool("set_repeat_mode", "set_repeat_mode", "Turn repeat off, repeat the active context, or repeat the current track.", &[("mode", Enum(&["off", "all", "one"]), true)], Local),
+    tool("set_shuffle", "set_shuffle", "Enable or disable shuffled playback of the active context.", &[("enabled", Boolean, true)], Local),
+    tool("get_audio_settings", "get_audio_settings", "Read playback speed, volume, mute, shuffle, repeat, ReplayGain and equalizer settings.", &[], ReadLocal),
+    tool("set_replay_gain", "set_replay_gain", "Choose volume normalization using track or album ReplayGain tags, or turn it off.", &[("mode", Enum(&["off", "track", "album"]), true)], Local),
+    tool("set_equalizer", "set_equalizer", "Enable or disable the equalizer and select a preset. Supply ten band gains in dB for the custom preset.", &[
+        ("enabled", Boolean, true),
+        ("preset", Enum(&["flat", "bass_boost", "vocal", "acoustic", "electronic", "rock", "classical", "late_night", "custom"]), true),
+        ("bands", FloatArray { len: 10, min: -12.0, max: 12.0 }, false),
+    ], Local),
+    tool("set_ab_loop", "set_ab_loop", "Mark the start and optional end of a passage to repeat in the current track. Omit start_secs to reuse the existing start.", &[
+        ("start_secs", Seconds, false), ("end_secs", Seconds, false),
+    ], Local),
+    tool("clear_ab_loop", "clear_ab_loop", "Clear the current track's A–B loop.", &[], Local),
+    tool("set_sleep_timer", "set_sleep_timer", "Choose either minutes to pause and preserve the track and A–B loop for Resume, or after_current_track to stop at natural EOF before the next track. These options are mutually exclusive.", &[
+        ("minutes", Integer { min: 1, max: 1440 }, false), ("after_current_track", Boolean, false),
+    ], Local),
+    tool("cancel_sleep_timer", "cancel_sleep_timer", "Cancel the active sleep timer.", &[], Local),
+    tool("play_context", "play_context", "Start playback in a library, album, artist, genre, favorites, playlist, smart playlist or explicit track list. Use id or name to select a collection and start_track_id to start within it.", &[
+        ("kind", Enum(&["library", "album", "artist", "genre", "favorites", "playlist", "smart_playlist", "custom"]), true),
+        ("id", Text, false), ("name", Text, false), ("track_ids", Paths, false), ("start_track_id", Text, false),
+    ], Local),
+    tool("resume_last_playback", "resume_last_playback", "Play the last saved track from its saved position if the track is still in the active library.", &[], Local),
+    tool("get_queue", "get_queue", "Read manually queued tracks, the active playback context and its position.", &[], ReadLocal),
+    tool("enqueue_tracks", "queue_add", "Add active library track IDs to the manual queue. Omit position to append, or use next to play them before existing queue entries.", &[
+        ("track_ids", Paths, true), ("position", Enum(&["next", "end"]), false),
+    ], Local),
+    tool("remove_from_queue", "queue_remove", "Remove a manual queue item by item_id or zero-based index.", &[("item_id", Text, false), ("index", INDEX, false)], Local),
+    tool("move_queue_item", "queue_move", "Move a queue item by item_id or zero-based from index. Set to for an absolute index or delta for a relative move. Set expected_revision to reject a stale queue snapshot.", &[
+        ("from", INDEX, false), ("to", INDEX, false), ("item_id", Text, false), ("delta", SignedInteger, false), ("expected_revision", REVISION, false),
+    ], Local),
+    tool("clear_queue", "queue_clear", "Clear manually queued tracks.", &[], Local),
+    tool("play_queue_item", "queue_play_item", "Play and consume a manual queue item by item_id while preserving the playback context. Pass expected_revision to reject a stale queue snapshot.", &[
+        ("item_id", Text, true), ("expected_revision", REVISION, false),
+    ], Local),
+    tool("play_context_index", "queue_play_context_index", "Play the exact occurrence at a zero-based index in get_queue.context_tracks while preserving the manual queue. Pass expected_revision to reject a stale queue snapshot.", &[
+        ("index", INDEX, true), ("expected_revision", REVISION, false),
+    ], Local),
+    tool("get_favorites", "get_favorites", "Read favorite tracks available in the active library.", &[], ReadLocal),
+    tool("set_favorite", "set_favorite", "Set or remove a track's favorite flag.", &[("track_id", Text, true), ("favorite", Boolean, true)], Local),
+    tool("toggle_favorite", "toggle_favorite", "Toggle a track's favorite flag and return its new value.", &[("track_id", Text, true)], Local),
+    tool("list_playlists", "list_playlists", "List saved playlist summaries for this device.", &[], ReadLocal),
+    tool("get_playlist", "get_playlist", "Read a saved playlist and its ordered entries, including unavailable tracks.", &[("id", Text, true)], ReadLocal),
+    tool("create_playlist", "create_playlist", "Create a saved playlist with an optional description.", &[("name", Text, true), ("description", Text, false)], Local),
+    tool("update_playlist", "update_playlist", "Set a saved playlist's name and description. Omit description to clear it.", &[("id", Text, true), ("name", Text, true), ("description", Text, false)], Local),
+    tool("delete_playlist", "delete_playlist", "Delete a saved playlist.", &[("id", Text, true)], Local),
+    tool("add_to_playlist", "add_to_playlist", "Append active library tracks to a playlist in the supplied order.", &[("playlist_id", Text, true), ("track_ids", Paths, true)], Local),
+    tool("remove_from_playlist", "remove_from_playlist", "Remove a single playlist entry by its item_id.", &[("playlist_id", Text, true), ("item_id", Text, true)], Local),
+    tool("reorder_playlist", "reorder_playlist", "Move a playlist entry by item_id or zero-based from index. Set to for an absolute index or delta for a relative move.", &[
+        ("playlist_id", Text, true), ("from", INDEX, false), ("to", INDEX, false), ("item_id", Text, false), ("delta", SignedInteger, false),
+    ], Local),
+    tool("play_playlist", "play_playlist", "Play the available tracks in a playlist. Start at a track ID or select a specific occurrence with start_item_id.", &[
+        ("playlist_id", Text, true), ("start_track_id", Text, false), ("start_item_id", Text, false),
+    ], Local),
+    tool("export_playlist_m3u", "export_playlist_m3u", "Return a suggested filename and UTF-8 M3U8 content for a playlist.", &[("playlist_id", Text, true)], ReadLocal),
+    tool("import_playlist_m3u", "import_playlist_m3u", "Create a named playlist from UTF-8 M3U or M3U8 text and report entries unmatched in the active library.", &[("name", Text, true), ("content", Text, true)], Local),
+    tool("get_smart_playlist", "get_smart_playlist", "Read tracks in an automatically generated collection.", &[
+        ("kind", Enum(&["favorites", "most_played", "recently_played", "unplayed", "hi_res_lossless"]), true),
     ], ReadLocal),
+    tool("list_albums", "list_albums", "List albums in the active library with album keys and source quality summaries.", &[], ReadLocal),
+    tool("list_artists", "list_artists", "List artists in the active library with track and album counts.", &[], ReadLocal),
+    tool("list_genres", "list_genres", "List tagged genres in the active library with track counts.", &[], ReadLocal),
+    tool("get_listening_history", "listening_history", "Read this device's listening totals and recent sessions with their track metadata. Filter by title, artist or album. Newest first, default page size 50.", &[
+        ("query", Text, false), ("offset", INDEX, false), ("limit", PAGE_SIZE, false),
+    ], ReadLocal),
+    tool("get_listening_stats", "listening_stats", "Read listening totals, top tracks, artists and albums, and daily activity. Omit days for all time. Limit defaults to 10 per top list.", &[
+        ("days", Integer { min: 1, max: 3650 }, false), ("limit", Integer { min: 1, max: 100 }, false),
+    ], ReadLocal),
+    tool("delete_history_entry", "delete_history_entry", "Delete one listening session on this device.", &[("session_id", Text, true)], Local),
+    tool("clear_listening_history", "clear_listening_history", "Delete all listening sessions on this device.", &[], Local),
+    tool("get_library", "library_query", "Read cached tracks with source audio metadata. Search titles, artists, albums, genres and codecs, filter and sort the matches, and page the results. Default page size is 50.", &[
+        ("query", Text, false),
+        ("artist", Text, false), ("album", Text, false), ("genre", Text, false), ("codec", Text, false),
+        ("lossless_only", Boolean, false), ("hi_res_only", Boolean, false), ("favorites_only", Boolean, false),
+        ("sort_by", LIBRARY_SORT_BY, false),
+        ("sort_dir", Enum(&["asc", "desc"]), false),
+        ("offset", INDEX, false), ("limit", PAGE_SIZE, false),
+    ], ReadLocal),
+    tool("play_library_query", "play_library_query", "Play all tracks matching the library filters in the requested sort order. Optionally set the first track and context name.", &[
+        ("query", Text, false),
+        ("artist", Text, false), ("album", Text, false), ("genre", Text, false), ("codec", Text, false),
+        ("lossless_only", Boolean, false), ("hi_res_only", Boolean, false), ("favorites_only", Boolean, false),
+        ("sort_by", LIBRARY_SORT_BY, false), ("sort_dir", Enum(&["asc", "desc"]), false),
+        ("start_track_id", Text, false), ("name", Text, false),
+    ], Local),
+    tool("get_track_artwork", "get_track_artwork", "Read embedded artwork availability and metadata for a cached track. Set include_data to true for base64 image data.", &[("id", Text, true), ("include_data", Boolean, false)], ReadLocal),
+    tool("get_track_lyrics", "get_track_lyrics", "Read lyrics available for a cached track, including timing when present.", &[("id", Text, true)], ReadLocal),
+    tool("list_bookmarks", "list_bookmarks", "Read saved bookmarks. Optionally restrict results to a track ID.", &[("track_id", Text, false)], ReadLocal),
+    tool("add_bookmark", "add_bookmark", "Save a labeled position in source seconds for an active library track.", &[("track_id", Text, true), ("position_secs", Seconds, true), ("label", Text, true)], Local),
+    tool("delete_bookmark", "delete_bookmark", "Delete a bookmark by its ID.", &[("id", Text, true)], Local),
+    tool("get_storage_info", "get_storage_info", "Read local database and library storage usage, duration and format counts.", &[], ReadLocal),
     tool("get_library_revision", "revision", "Read the current library revision in this FEOMS process.", &[], ReadLocal),
     tool("set_local_folder", "set_folder", "Choose and scan an absolute path to a local music folder (desktop only).", &[("path", Text, true)], Local),
     tool("refresh_library", "refresh", "Rescan the active library on the device.", &[], Local),
+    tool("get_drive_downloads", "drive_downloads", "Read per-track download states and byte counts. By default the page follows the active transfer. Set offset to inspect another part of the queue.", &[
+        ("offset", INDEX, false),
+        ("limit", PAGE_SIZE, false),
+    ], ReadLocal),
     tool("get_drive_status", "drive_status", "Read Google Drive connection, folders and sync status.", &[], ReadLocal),
+    tool("check_drive_changes", "drive_check", "Wake the automatic Drive check. Returns immediately. Use get_drive_status to observe sync.", &[], Drive),
     tool("connect_google_drive", "drive_connect", "Start Google Drive authorization. The user may need to consent in the system UI.", &[], Drive),
     tool("disconnect_google_drive", "drive_disconnect", "Disconnect Google Drive and retain the downloaded library.", &[], Drive),
     tool("list_drive_folders", "drive_folders", "List direct child folders for a Drive folder ID. Defaults to My Drive.", &[("parent", Text, false)], ReadDrive),
@@ -161,13 +341,15 @@ impl Tool {
     }
 
     fn command(&self, arguments: &Map<String, Value>) -> Value {
-        let mut command = if self.command == "library" {
-            Map::new()
-        } else {
-            arguments.clone()
+        let mut command = arguments.clone();
+        let default = match self.command {
+            "drive_folders" => Some(("parent", json!("root"))),
+            "queue_add" => Some(("position", json!("end"))),
+            "get_track_artwork" => Some(("include_data", json!(false))),
+            _ => None,
         };
-        if self.command == "drive_folders" {
-            command.entry("parent").or_insert(json!("root"));
+        if let Some((key, value)) = default {
+            command.entry(key).or_insert(value);
         }
         command.insert("op".into(), json!(self.command));
         Value::Object(command)
@@ -182,6 +364,16 @@ const RESOURCES: &[(&str, &str, &str)] = &[
         "Google Drive status",
         "drive_status",
     ),
+    ("feoms://queue", "Playback queue", "get_queue"),
+    ("feoms://playlists", "Saved playlists", "list_playlists"),
+    ("feoms://favorites", "Favorite tracks", "get_favorites"),
+    ("feoms://stats", "Listening statistics", "listening_stats"),
+    (
+        "feoms://audio-settings",
+        "Audio settings",
+        "get_audio_settings",
+    ),
+    ("feoms://storage", "Local storage usage", "get_storage_info"),
 ];
 
 pub fn parse(bytes: &[u8]) -> Result<Value, Value> {
@@ -327,7 +519,7 @@ fn dispatch_one(
             let command = tool.command(&arguments);
             match execute(command) {
                 Ok(value) => {
-                    let value = tool_result(tool.command, value, &arguments);
+                    let value = tool_result(tool.command, value);
                     if matches!(version, LATEST | "2025-06-18") {
                         let object = if value.is_object() {
                             value
@@ -355,36 +547,8 @@ fn tool_error(message: &str) -> Value {
     json!({"isError": true, "content": [{"type": "text", "text": message}]})
 }
 
-fn tool_result(op: &str, mut value: Value, arguments: &Map<String, Value>) -> Value {
+fn tool_result(op: &str, value: Value) -> Value {
     match op {
-        "library" => {
-            let query = arguments
-                .get("query")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_lowercase();
-            let offset = arguments.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
-            let limit = arguments.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
-            if let Some(tracks) = value.get_mut("tracks").and_then(Value::as_array_mut) {
-                let mut matches = std::mem::take(tracks);
-                if !query.is_empty() {
-                    matches.retain(|track| {
-                        ["title", "artist"].iter().any(|field| {
-                            track[field]
-                                .as_str()
-                                .is_some_and(|text| text.to_lowercase().contains(&query))
-                        })
-                    });
-                }
-                let count = matches.len();
-                tracks.extend(matches.into_iter().skip(offset).take(limit));
-                value["total"] = json!(count);
-                value["next_offset"] =
-                    json!((offset.saturating_add(limit) < count).then(|| offset + limit));
-            }
-            value
-        }
         "set_folder" | "refresh" | "drive_sync" => json!({
             "folder": value["folder"],
             "drive": value["drive"],

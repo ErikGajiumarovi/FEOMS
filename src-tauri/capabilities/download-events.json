@@ -1,0 +1,6 @@
+{
+  "identifier": "download-events",
+  "description": "Allow the local player window to listen for download queue updates.",
+  "windows": ["main"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+}

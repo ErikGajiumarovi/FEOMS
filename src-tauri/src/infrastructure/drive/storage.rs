@@ -1,8 +1,8 @@
 use super::{
     api::{validate_id, DriveApi, DriveChange, DriveFile, DOWNLOAD_CHUNK_SIZE},
-    check_cancel, FolderContents,
+    check_cancel, DownloadTransfers, FolderContents,
 };
-use crate::application::drive::DriveItem;
+use crate::application::drive::{DownloadPhase, DownloadTrack, DriveItem};
 use md5::Md5;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -292,6 +292,7 @@ pub(super) struct Snapshot {
 }
 
 pub(super) struct IdleBaseline {
+    pub(super) root: PathBuf,
     pub(super) cursor: String,
     pub(super) reused: usize,
     known_folders: BTreeSet<String>,
@@ -367,11 +368,19 @@ impl Store {
         self.baseline(&self.folder.join(generation_name), folder)
     }
 
-    pub(super) fn idle_baseline(&self, root: &Path, folder: &DriveFile) -> Option<IdleBaseline> {
-        let (root, manifest) = self.baseline(root, folder)?;
+    pub(super) fn idle_baseline(
+        &self,
+        root: Option<&Path>,
+        folder: &DriveFile,
+    ) -> Option<IdleBaseline> {
+        let (root, manifest) = match root {
+            Some(root) => self.baseline(root, folder),
+            None => self.committed_baseline(folder),
+        }?;
         let cursor: Cursor = read_json(&self.folder.join(CURSOR)).ok()??;
         (root.file_name()?.to_str()? == cursor.generation && !cursor.token.is_empty()).then_some(
             IdleBaseline {
+                root,
                 cursor: cursor.token,
                 reused: manifest.files.len(),
                 known_folders: manifest.known_folders,
@@ -387,6 +396,7 @@ impl Store {
         api: &DriveApi<'_>,
         published_root: Option<&Path>,
         cancel: &AtomicBool,
+        downloads: &DownloadTransfers,
     ) -> Result<Snapshot, String> {
         check_cancel(cancel)?;
         let generations = generations(&self.folder).map_err(storage_error)?;
@@ -425,14 +435,14 @@ impl Store {
             known_folders: folders,
             known_files: files,
         };
-        let mut downloaded = 0;
+        let mut pending = Vec::new();
         let mut reused = 0;
         for (id, file) in audio {
             check_cancel(cancel)?;
             let content = Content::from_drive(&file)?;
             let media_key = key(&id);
             let target = tracks.join(&media_key);
-            let (local_sha256, content) = match reuse(
+            if let Some(local_sha256) = reuse(
                 previous.as_ref(),
                 &id,
                 &media_key,
@@ -440,23 +450,50 @@ impl Store {
                 &target,
                 cancel,
             )? {
-                Some(sha256) => {
-                    reused += 1;
-                    (sha256, content)
-                }
-                None => {
-                    downloaded += 1;
-                    download(api, &file, &content, &target, cancel)?
-                }
-            };
+                reused += 1;
+                manifest.files.insert(
+                    id,
+                    Track {
+                        name: file.name,
+                        content,
+                        local_sha256,
+                    },
+                );
+            } else {
+                pending.push((file, content, target));
+            }
+        }
+
+        let downloaded = pending.len();
+        let tracks_to_download = pending
+            .iter()
+            .map(|(file, content, _)| DownloadTrack {
+                id: file.id.clone(),
+                name: file.name.clone(),
+                phase: DownloadPhase::Queued,
+                received_bytes: 0,
+                total_bytes: content.size,
+            })
+            .collect();
+        downloads.begin(tracks_to_download);
+        for (index, (file, content, target)) in pending.into_iter().enumerate() {
+            check_cancel(cancel)?;
+            downloads.queue.lock().unwrap().tracks[index].phase = DownloadPhase::Downloading;
+            let (local_sha256, content) =
+                download(api, &file, &content, &target, cancel, |received| {
+                    downloads.queue.lock().unwrap().tracks[index].received_bytes = received;
+                })?;
             manifest.files.insert(
-                id,
+                file.id,
                 Track {
                     name: file.name,
                     content,
                     local_sha256,
                 },
             );
+            let mut queue = downloads.queue.lock().unwrap();
+            queue.tracks[index].phase = DownloadPhase::Verified;
+            queue.verified += 1;
         }
 
         check_cancel(cancel)?;
@@ -676,6 +713,7 @@ fn download(
     content: &Content,
     target: &Path,
     cancel: &AtomicBool,
+    mut report: impl FnMut(u64),
 ) -> Result<(String, Content), String> {
     let mut output = new_media(target)?;
     let mut hasher = MediaHasher::default();
@@ -698,8 +736,14 @@ fn download(
             output.set_len(0).map_err(storage_error)?;
             output.rewind().map_err(storage_error)?;
             hasher = MediaHasher::default();
+            offset = 0;
+            report(0);
         }
-        if let Some(interruption) = hasher.copy(response, &mut output, expected, cancel)? {
+        if let Some(interruption) =
+            hasher.copy(response, &mut output, expected, cancel, |written| {
+                report(offset + written)
+            })?
+        {
             // A full response to a resumed request ignored the Range header.
             // Retrying after another interruption could keep replaying those bytes.
             if restarted || interruption.written == 0 || interruption.written == expected {
@@ -708,11 +752,7 @@ fn download(
             offset += interruption.written;
             continue;
         }
-        offset = if restarted {
-            expected
-        } else {
-            offset + expected
-        };
+        offset += expected;
         if offset == content.size {
             break;
         }
@@ -760,7 +800,7 @@ pub(super) fn hash_media(
     cancel: &AtomicBool,
 ) -> Result<Hashes, String> {
     let mut hasher = MediaHasher::default();
-    if let Some(interruption) = hasher.copy(input, output, expected, cancel)? {
+    if let Some(interruption) = hasher.copy(input, output, expected, cancel, |_| {})? {
         return Err(interruption.message.into());
     }
     Ok(hasher.finish())
@@ -784,6 +824,7 @@ impl MediaHasher {
         mut output: impl Write,
         expected: u64,
         cancel: &AtomicBool,
+        mut report: impl FnMut(u64),
     ) -> Result<Option<ReadInterruption>, String> {
         let mut buffer = [0u8; 64 * 1024];
         let mut remaining = expected;
@@ -803,13 +844,25 @@ impl MediaHasher {
             if count == 0 {
                 break;
             }
-            remaining = remaining
-                .checked_sub(count as u64)
-                .ok_or("Аудиофайл Google Drive превышает заявленный размер.")?;
-            let bytes = &buffer[..count];
-            output.write_all(bytes).map_err(storage_error)?;
-            self.md5.update(bytes);
-            self.sha256.update(bytes);
+            if count as u64 > remaining {
+                return Err("Аудиофайл Google Drive превышает заявленный размер.".into());
+            }
+            let mut bytes = &buffer[..count];
+            while !bytes.is_empty() {
+                check_cancel(cancel)?;
+                let written = match output.write(bytes) {
+                    Ok(0) => return Err(storage_error(io::ErrorKind::WriteZero.into())),
+                    Ok(n) => n,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(storage_error(error)),
+                };
+                let (saved, rest) = bytes.split_at(written);
+                self.md5.update(saved);
+                self.sha256.update(saved);
+                remaining -= written as u64;
+                report(expected - remaining);
+                bytes = rest;
+            }
         }
         Ok((remaining != 0).then_some(ReadInterruption {
             written: expected - remaining,
@@ -986,5 +1039,37 @@ fn storage_error(error: io::Error) -> String {
             "В локальном хранилище недостаточно места для синхронизации Google Drive.".into()
         }
         _ => format!("Ошибка локального хранилища Google Drive. {error}"),
+    }
+}
+
+#[cfg(test)]
+mod write_tests {
+    use super::*;
+
+    #[test]
+    fn reports_a_partial_write_before_the_next_write_fails() {
+        struct PartialWriter(bool);
+        impl Write for PartialWriter {
+            fn write(&mut self, _bytes: &[u8]) -> io::Result<usize> {
+                if self.0 {
+                    return Err(io::Error::other("write failed"));
+                }
+                self.0 = true;
+                Ok(2)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut counts = Vec::new();
+        let result = MediaHasher::default().copy(
+            &b"data"[..],
+            PartialWriter(false),
+            4,
+            &AtomicBool::new(false),
+            |count| counts.push(count),
+        );
+        assert!(result.is_err());
+        assert_eq!(counts, [2]);
     }
 }

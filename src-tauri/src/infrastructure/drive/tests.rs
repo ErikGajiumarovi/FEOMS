@@ -86,7 +86,7 @@ impl Server {
     }
 
     fn adapter(&self, base: &Path, auth: Arc<Auth>) -> GoogleDrive {
-        let mut drive = GoogleDrive::new(base.to_owned(), auth);
+        let mut drive = GoogleDrive::new(base.to_owned(), auth, |_| {});
         drive.endpoint = format!("http://{}/drive/v3", self.address);
         drive.upload_endpoint = format!("http://{}/upload/drive/v3", self.address);
         drive
@@ -111,6 +111,7 @@ struct Reply {
     extra_headers: String,
     disconnect: bool,
     cancel_after_prefix: Option<Arc<AtomicBool>>,
+    pause_after_prefix: Option<(usize, std::sync::mpsc::Receiver<()>)>,
 }
 
 impl Reply {
@@ -141,6 +142,7 @@ impl Reply {
             extra_headers: String::new(),
             disconnect: false,
             cancel_after_prefix: None,
+            pause_after_prefix: None,
         }
     }
 }
@@ -210,7 +212,14 @@ fn serve(mut stream: TcpStream, handle: &impl Fn(Request) -> Reply) {
         response.status, response.extra_headers
     );
     let result = stream.write_all(headers.as_bytes()).and_then(|()| {
-        if let Some(cancel) = response.cancel_after_prefix {
+        if let Some((prefix, resume)) = response.pause_after_prefix {
+            let (first, rest) = response.body.split_at(prefix);
+            stream.write_all(first)?;
+            resume
+                .recv_timeout(Duration::from_secs(10))
+                .map_err(io::Error::other)?;
+            stream.write_all(rest)
+        } else if let Some(cancel) = response.cancel_after_prefix {
             let (first, rest) = response.body.split_at(64 * 1024);
             stream.write_all(first)?;
             cancel.store(true, Ordering::Release);
@@ -834,7 +843,7 @@ fn plays_downloaded_mp3_and_high_rate_flac_after_offline_restart() {
     use crate::{
         application::{drive::Drive, Command, Reply as AppReply, Service},
         domain::Phase,
-        infrastructure::{audio::AudioEngine, collection::LocalCollection},
+        infrastructure::{audio::AudioEngine, database::DeviceDatabase},
         presentation::agent,
     };
 
@@ -870,27 +879,48 @@ fn plays_downloaded_mp3_and_high_rate_flac_after_offline_restart() {
             (format, (metadata, bytes))
         })
         .collect();
-    let server = Server::start(move |url| match url.path() {
-        "/drive/v3/about" => Reply::json(json!({"user":{"permissionId":"offline-test"}})),
-        "/drive/v3/changes/startPageToken" => {
-            Reply::json(json!({"startPageToken":"offline-start"}))
-        }
-        "/drive/v3/files/home" => Reply::json(folder("home", "Music")),
-        "/drive/v3/files" => files(
-            media
-                .values()
-                .map(|(metadata, _)| metadata.clone())
-                .collect(),
-        ),
-        path => {
-            let (metadata, bytes) = &media[path.rsplit('/').next().unwrap()];
-            if url
-                .query_pairs()
-                .any(|(param, value)| param == "alt" && value == "media")
+    let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    let server = Server::with_requests(move |request| {
+        let url = &request.url;
+        match url.path() {
+            "/drive/v3/about" => Reply::json(json!({"user":{"permissionId":"offline-test"}})),
+            "/drive/v3/changes/startPageToken" => {
+                Reply::json(json!({"startPageToken":"offline-start"}))
+            }
+            "/drive/v3/files/home" => Reply::json(writable("home", "FEOMS")),
+            "/drive/v3/files"
+                if url
+                    .query_pairs()
+                    .any(|(key, value)| key == "q" && value.contains("name = 'FEOMS'")) =>
             {
-                Reply::bytes(bytes.clone())
-            } else {
-                Reply::json(metadata.clone())
+                files(vec![writable("home", "FEOMS")])
+            }
+            "/drive/v3/files" => files(
+                media
+                    .values()
+                    .map(|(metadata, _)| metadata.clone())
+                    .collect(),
+            ),
+            path => {
+                let (metadata, bytes) = &media[path.rsplit('/').next().unwrap()];
+                if url
+                    .query_pairs()
+                    .any(|(param, value)| param == "alt" && value == "media")
+                {
+                    if metadata["id"] == "flac" {
+                        if request.headers["range"].starts_with("bytes=0-") {
+                            return Reply::bytes(&bytes[..128])
+                                .status("206 Partial Content")
+                                .header("Content-Range", &format!("bytes 0-127/{}", bytes.len()));
+                        }
+                        paused_tx.send(()).unwrap();
+                        resume_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                    }
+                    request.range_reply(bytes)
+                } else {
+                    Reply::json(metadata.clone())
+                }
             }
         }
     });
@@ -898,40 +928,96 @@ fn plays_downloaded_mp3_and_high_rate_flac_after_offline_restart() {
     let profile = tempfile::tempdir().unwrap();
     let address = server.address;
     let auth = Arc::new(Auth::default());
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
     let service = || {
-        let mut remote = GoogleDrive::new(profile.path().join("drive"), auth.clone());
+        let started = started_tx.clone();
+        let mut remote =
+            GoogleDrive::new(profile.path().join("drive"), auth.clone(), move |page| {
+                started.send(page).unwrap();
+            });
         remote.endpoint = format!("http://{}/drive/v3", address);
+        let database = DeviceDatabase::open(profile.path()).unwrap();
         Arc::new(
-            Service::new(
-                Box::new(LocalCollection(profile.path().join("library.json"))),
+            Service::with_history(
+                Box::new(database.clone()),
                 Box::new(AudioEngine::new()),
                 Some(Drive {
                     auth: auth.clone(),
                     remote: Box::new(remote),
                 }),
+                Arc::new(database),
             )
             .unwrap(),
         )
     };
     let online = service();
-    let AppReply::Library(saved) = online
-        .execute(Command::DriveSync {
-            folder: Some("home".into()),
-        })
-        .unwrap()
-    else {
-        panic!("Drive sync did not return a library")
+    // The long interval proves that consent wakes the worker immediately.
+    let mut background = online
+        .start_background_sync(Duration::from_secs(600), Duration::from_secs(600))
+        .unwrap();
+    online.execute(Command::DriveConnect).unwrap();
+    let start = started_rx.recv_timeout(Duration::from_secs(15)).unwrap();
+    assert_eq!(start.total, 2);
+    assert_eq!(start.tracks[0].id, "flac");
+    assert_eq!(
+        start.tracks[0].phase,
+        crate::application::drive::DownloadPhase::Downloading
+    );
+    assert_eq!(start.tracks[0].received_bytes, 0);
+    paused_rx.recv_timeout(Duration::from_secs(15)).unwrap();
+    let app_queue = serde_json::to_value(
+        online
+            .execute(Command::DriveDownloads {
+                offset: None,
+                limit: None,
+            })
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(app_queue["total"], 2);
+    assert_eq!(app_queue["tracks"][0]["id"], "flac");
+    assert_eq!(app_queue["tracks"][0]["phase"], "downloading");
+    assert_eq!(app_queue["tracks"][0]["received_bytes"], 128);
+    assert_eq!(app_queue["tracks"][1]["phase"], "queued");
+    let live_agent = agent::start(online.clone(), profile.path()).unwrap();
+    let connection: Value =
+        serde_json::from_slice(&fs::read(profile.path().join("agent.json")).unwrap()).unwrap();
+    let from_mcp: Value = reqwest::blocking::Client::new().post(connection["mcp_url"].as_str().unwrap())
+        .bearer_auth(connection["token"].as_str().unwrap())
+        .header("Accept", "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", "2025-11-25")
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_drive_downloads","arguments":{}}}))
+        .send().unwrap().error_for_status().unwrap().json().unwrap();
+    assert_eq!(from_mcp["result"]["structuredContent"], app_queue);
+    resume_tx.send(()).unwrap();
+    drop(live_agent);
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let saved = loop {
+        let AppReply::Library(library) = online.execute(Command::Library).unwrap() else {
+            unreachable!()
+        };
+        if library.tracks.len() == 2 {
+            break library;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "automatic sync timed out"
+        );
+        thread::sleep(Duration::from_millis(25));
     };
-    assert_eq!(saved.tracks.len(), 2);
+    background.shutdown(Duration::from_secs(2));
+    drop(background);
     drop(online);
     drop(server);
 
+    let online_tokens = auth.tokens.load(Ordering::Relaxed);
     let offline = service();
     let AppReply::Library(library) = offline.execute(Command::Library).unwrap() else {
         panic!("offline startup did not load a library")
     };
     assert_eq!(library.tracks, saved.tracks);
-    let _agent = agent::start(offline.clone(), profile.path()).unwrap();
+    let mut monitor = offline.start_playback_monitor(|_| |_| {}).unwrap();
+    let agent = agent::start(offline.clone(), profile.path()).unwrap();
     let discovery: Value =
         serde_json::from_slice(&fs::read(profile.path().join("agent.json")).unwrap()).unwrap();
     let client = reqwest::blocking::Client::new();
@@ -946,6 +1032,19 @@ fn plays_downloaded_mp3_and_high_rate_flac_after_offline_restart() {
             .unwrap()
             .json()
             .unwrap()
+    };
+    let mcp_call = |name: &str, arguments: Value| -> Value {
+        let response: Value = client.post(discovery["mcp_url"].as_str().unwrap())
+            .bearer_auth(discovery["token"].as_str().unwrap())
+            .header("Accept", "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", "2025-11-25")
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}}))
+            .send().unwrap().error_for_status().unwrap().json().unwrap();
+        assert!(
+            response["result"]["structuredContent"].is_object(),
+            "{response}"
+        );
+        response["result"]["structuredContent"].clone()
     };
     assert_eq!(
         agent_command("library")["tracks"].as_array().unwrap().len(),
@@ -962,22 +1061,64 @@ fn plays_downloaded_mp3_and_high_rate_flac_after_offline_restart() {
         let AppReply::Playback(playing) = offline
             .execute(Command::Play {
                 id: track.id.clone(),
+                expected_source_key: None,
             })
             .unwrap()
         else {
             panic!("play did not return playback state")
         };
         assert_eq!(playing.phase, Phase::Playing);
-        assert_eq!(agent_command("pause")["phase"], "paused");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while agent_command("state")["position_secs"].as_f64().unwrap() < 0.18 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "playback did not advance"
+            );
+            thread::sleep(Duration::from_millis(35));
+        }
+        assert_eq!(mcp_call("pause_playback", json!({}))["phase"], "paused");
         let AppReply::Playback(paused) = offline.execute(Command::State).unwrap() else {
             panic!("state did not return playback state")
         };
         assert_eq!(paused.phase, Phase::Paused);
+        let end = track.duration_secs.unwrap();
+        let edge = mcp_call("seek_playback", json!({"position_secs": end}));
+        assert_eq!(edge["phase"], "paused");
+        assert!(edge["position_secs"].as_f64().unwrap() > end - 0.1);
+        assert_eq!(
+            mcp_call("seek_playback", json!({"position_secs":3.1}))["phase"],
+            "paused"
+        );
         offline.execute(Command::Resume).unwrap();
         assert_eq!(agent_command("state")["phase"], "playing");
         offline.execute(Command::Stop).unwrap();
     }
-    assert_eq!(auth.tokens.load(Ordering::Relaxed), 1);
+    let history = mcp_call("get_listening_history", json!({"limit": 1}));
+    assert_eq!(history["total_sessions"], 2);
+    assert_eq!(history["entries"].as_array().unwrap().len(), 1);
+    let total_ms = history["total_ms"].as_u64().unwrap();
+    assert!(
+        (200..5000).contains(&total_ms),
+        "unexpected listening time {total_ms}"
+    );
+    drop(agent);
+    monitor.shutdown();
+    drop(monitor);
+    drop(offline);
+    let restarted = service();
+    let persisted = serde_json::to_value(
+        restarted
+            .execute(Command::ListeningHistory {
+                offset: None,
+                limit: None,
+                query: None,
+            })
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(persisted["total_ms"], total_ms);
+    assert_eq!(persisted["total_sessions"], 2);
+    assert_eq!(auth.tokens.load(Ordering::Relaxed), online_tokens);
 }
 
 fn writable(id: &str, name: &str) -> Value {
@@ -1285,7 +1426,8 @@ fn background_skips_unrelated_changes_and_reconciles_changes_inside_subfolders()
     }
     let cancel = AtomicBool::new(false);
     let idle = drive
-        .sync("home", Some(&first.root), SyncMode::Background, &cancel)
+        // With a desktop local folder active only the cache knows the last Drive root.
+        .sync("home", None, SyncMode::Background, &cancel)
         .unwrap();
     assert_eq!(idle.root, first.root);
     assert!(!idle.changed);
@@ -1866,6 +2008,66 @@ fn download_assembles_verified_ranges_and_renews_access_between_chunks() {
 }
 
 #[test]
+fn progress_resets_when_drive_replaces_a_resumed_range_with_the_full_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let bytes = vec![7; 256 * 1024];
+    let size = bytes.len();
+    let first = 128 * 1024;
+    let restarted_prefix = 32 * 1024;
+    let meta = json!({
+        "id":"media", "name":"Restart.flac", "mimeType":"audio/flac",
+        "size":size.to_string(), "md5Checksum":hex::encode(Md5::digest(&bytes)),
+    });
+    let (resume, receiver) = std::sync::mpsc::channel();
+    let (restarting, restarted) = std::sync::mpsc::channel();
+    let receiver = Mutex::new(Some(receiver));
+    let server = Server::with_requests(move |request| match request.url.path() {
+        "/drive/v3/about" => Reply::json(json!({"user":{"permissionId":"restart-test"}})),
+        "/drive/v3/files/home" => Reply::json(folder("home", "Music")),
+        "/drive/v3/changes/startPageToken" => Reply::json(json!({"startPageToken":"start"})),
+        "/drive/v3/files" => files(vec![meta.clone()]),
+        "/drive/v3/files/media" if request.headers.contains_key("range") => {
+            if request.headers["range"].starts_with("bytes=0-") {
+                Reply::bytes(&bytes[..first])
+                    .status("206 Partial Content")
+                    .header("Content-Range", &format!("bytes 0-{}/{}", first - 1, size))
+            } else {
+                assert!(request.headers["range"].starts_with(&format!("bytes={first}-")));
+                restarting.send(()).unwrap();
+                let mut reply = Reply::bytes(bytes.clone());
+                reply.pause_after_prefix =
+                    Some((restarted_prefix, receiver.lock().unwrap().take().unwrap()));
+                reply
+            }
+        }
+        "/drive/v3/files/media" => Reply::json(meta.clone()),
+        path => panic!("unexpected path {path}"),
+    });
+    let drive = server.adapter(temp.path(), Arc::new(Auth::default()));
+    thread::scope(|scope| {
+        let sync = scope.spawn(|| full_sync(&drive, "home", None));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        restarted.recv_timeout(Duration::from_secs(5)).unwrap();
+        // The restarted response stalls here, so a counter retaining the old range cannot pass.
+        loop {
+            let page = drive.downloads(None, 8);
+            if page
+                .tracks
+                .first()
+                .is_some_and(|track| track.received_bytes == restarted_prefix as u64)
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{page:?}");
+            thread::sleep(Duration::from_millis(5));
+        }
+        resume.send(()).unwrap();
+        assert_eq!(sync.join().unwrap().unwrap().downloaded, 1);
+    });
+    assert_eq!(drive.downloads(None, 8).total, 0);
+}
+
+#[test]
 fn download_rejects_missing_or_invalid_content_ranges() {
     for header in [
         None,
@@ -2007,6 +2209,7 @@ fn cancellation_during_media_read_discards_stage_and_keeps_published_snapshot() 
         .sync("home", Some(&first.root), SyncMode::Full, &cancel)
         .unwrap_err();
     assert!(error.contains("отменена"));
+    assert_eq!(drive.downloads(None, 8).total, 0);
     assert!(original_names(&first.root).unwrap().is_empty());
     assert_eq!(
         fs::read_dir(first.root.parent().unwrap()).unwrap().count(),

@@ -6,8 +6,8 @@ mod tests;
 
 use crate::{
     application::drive::{
-        DriveAuth, DriveItem, DriveRemote, SyncMode, SyncResult, UploadFailure, UploadReport,
-        UploadedTrack,
+        DownloadPage, DownloadTrack, DriveAuth, DriveItem, DriveRemote, SyncMode, SyncResult,
+        UploadFailure, UploadReport, UploadedTrack,
     },
     infrastructure::{local_files::canonical_local, probe::Probe},
 };
@@ -20,22 +20,70 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
 };
 
 pub use storage::original_names;
+
+#[derive(Default)]
+struct DownloadQueue {
+    tracks: Vec<DownloadTrack>,
+    verified: usize,
+}
+
+struct DownloadTransfers {
+    queue: Mutex<DownloadQueue>,
+    on_start: Box<dyn Fn(DownloadPage) + Send + Sync>,
+}
+
+impl DownloadTransfers {
+    fn begin(&self, mut tracks: Vec<DownloadTrack>) {
+        let Some(first) = tracks.first_mut() else {
+            return;
+        };
+        first.phase = crate::application::drive::DownloadPhase::Downloading;
+        *self.queue.lock().unwrap() = DownloadQueue {
+            tracks,
+            verified: 0,
+        };
+        (self.on_start)(self.page(None, 8));
+    }
+
+    fn page(&self, offset: Option<usize>, limit: usize) -> DownloadPage {
+        let queue = self.queue.lock().unwrap();
+        let total = queue.tracks.len();
+        let start = offset
+            .unwrap_or_else(|| queue.verified.min(total.saturating_sub(limit)))
+            .min(total);
+        DownloadPage {
+            offset: start,
+            total,
+            verified: queue.verified,
+            tracks: queue.tracks[start..start.saturating_add(limit).min(total)].to_vec(),
+        }
+    }
+}
 
 pub struct GoogleDrive {
     base: PathBuf,
     auth: Arc<dyn DriveAuth>,
     endpoint: String,
     upload_endpoint: String,
+    downloads: DownloadTransfers,
 }
 
 impl GoogleDrive {
-    pub fn new(base: PathBuf, auth: Arc<dyn DriveAuth>) -> Self {
+    pub fn new(
+        base: PathBuf,
+        auth: Arc<dyn DriveAuth>,
+        on_start: impl Fn(DownloadPage) + Send + Sync + 'static,
+    ) -> Self {
         Self {
+            downloads: DownloadTransfers {
+                queue: Mutex::default(),
+                on_start: Box::new(on_start),
+            },
             base,
             auth,
             endpoint: api::ENDPOINT.into(),
@@ -103,6 +151,10 @@ impl GoogleDrive {
 }
 
 impl DriveRemote for GoogleDrive {
+    fn downloads(&self, offset: Option<usize>, limit: usize) -> DownloadPage {
+        self.downloads.page(offset, limit)
+    }
+
     fn folders(&self, parent: &str) -> Result<Vec<DriveItem>, String> {
         validate_id(parent)?;
         let api = self.api()?;
@@ -185,24 +237,22 @@ impl DriveRemote for GoogleDrive {
         let folder = api.folder(folder)?;
         let store = storage::Store::open(&self.base, api.account(), &folder.id)?;
         if mode == SyncMode::Background {
-            if let Some(root) = published_root {
-                if let Some(baseline) = store.idle_baseline(root, &folder) {
-                    if let Some(commit_cursor) =
-                        api.changes_since(&folder, &baseline.cursor, cancel, |change| {
-                            baseline.unrelated(change)
-                        })?
-                    {
-                        return Ok(SyncResult {
-                            root: root.to_path_buf(),
-                            folder_id: folder.id,
-                            folder_name: folder.name,
-                            downloaded: 0,
-                            reused: baseline.reused,
-                            removed: 0,
-                            changed: false,
-                            commit_cursor: Some(commit_cursor),
-                        });
-                    }
+            if let Some(baseline) = store.idle_baseline(published_root, &folder) {
+                if let Some(commit_cursor) =
+                    api.changes_since(&folder, &baseline.cursor, cancel, |change| {
+                        baseline.unrelated(change)
+                    })?
+                {
+                    return Ok(SyncResult {
+                        root: baseline.root,
+                        folder_id: folder.id,
+                        folder_name: folder.name,
+                        downloaded: 0,
+                        reused: baseline.reused,
+                        removed: 0,
+                        changed: false,
+                        commit_cursor: Some(commit_cursor),
+                    });
                 }
             }
         }
@@ -210,7 +260,16 @@ impl DriveRemote for GoogleDrive {
         check_cancel(cancel)?;
         let start_token = api.start_page_token(&folder)?;
         let files = audio_files(&api, &folder, cancel)?;
-        let snapshot = store.sync(&folder, files, &api, published_root, cancel)?;
+        let result = store.sync(
+            &folder,
+            files,
+            &api,
+            published_root,
+            cancel,
+            &self.downloads,
+        );
+        *self.downloads.queue.lock().unwrap() = DownloadQueue::default();
+        let snapshot = result?;
         Ok(SyncResult {
             root: snapshot.root,
             folder_id: folder.id,

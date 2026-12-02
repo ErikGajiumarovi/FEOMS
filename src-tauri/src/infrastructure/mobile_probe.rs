@@ -1,13 +1,17 @@
-use super::local_files;
+use super::media::{
+    is_lyrics_tag, local_media_path, parse_gain, parse_number, parse_year, MAX_LYRICS_BYTES,
+};
 use crate::domain::Track;
+use std::borrow::Cow;
 use std::fs::File;
-use std::io;
 use std::path::Path;
 use symphonia::core::codecs::audio::AudioCodecParameters;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatReader, Track as MediaTrack, TrackType};
 use symphonia::core::io::MediaSourceStream;
-use symphonia::core::meta::{StandardTag, Tag};
+use symphonia::core::meta::{
+    MetadataContainer, MetadataRevision, RawValue, StandardTag, Tag, Visual,
+};
 use symphonia::core::units::Duration;
 use symphonia::default::{get_codecs, get_probe};
 
@@ -24,26 +28,21 @@ impl Probe {
 }
 
 pub(super) fn open_format(path: &Path) -> Result<Box<dyn FormatReader>, String> {
-    let path = local_files::canonical_local(path)
+    open_format_with_size(path).map(|(format, _)| format)
+}
+
+fn open_format_with_size(path: &Path) -> Result<(Box<dyn FormatReader>, Option<u64>), String> {
+    let file = local_media_path(path)
+        .and_then(File::open)
         .map_err(|error| format!("Не удалось открыть локальный аудиофайл: {error}"))?;
-    let file = open_regular_file(&path)
-        .map_err(|error| format!("Не удалось открыть локальный аудиофайл: {error}"))?;
+    let size = file.metadata().ok().map(|metadata| metadata.len());
     let stream = MediaSourceStream::new(Box::new(file), Default::default());
 
     // Drive stores files under opaque names. Detect the format from its bytes.
     get_probe()
         .probe(&Hint::new(), stream, Default::default(), Default::default())
+        .map(|format| (format, size))
         .map_err(|error| format!("Не удалось распознать аудиофайл: {error}"))
-}
-
-fn open_regular_file(path: &Path) -> io::Result<File> {
-    if !path.metadata()?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Требуется обычный файл.",
-        ));
-    }
-    File::open(path)
 }
 
 pub(super) fn audio_track(
@@ -70,7 +69,7 @@ pub(super) fn duration_secs(track: &MediaTrack, sample_rate: Option<u32>) -> Opt
 }
 
 fn read_track(path: &Path, id: String) -> Option<Track> {
-    let mut format = open_format(path).ok()?;
+    let (mut format, file_size_bytes) = open_format_with_size(path).ok()?;
     let (media_track, parameters) = audio_track(format.as_ref())?;
     // Check the decoder can be initialized for this specific file and codec profile.
     let decoder = get_codecs()
@@ -126,16 +125,8 @@ fn read_track(path: &Path, id: String) -> Option<Track> {
         .or_else(|| positive(packet_secs).map(|seconds| packet_bytes as f64 * 8.0 / seconds))
         .map(|rate| rate.round() as u64)
         .filter(|rate| *rate > 0);
-    let (title, artist) = read_tags(format.as_mut(), track_id);
-
-    Some(Track {
+    let mut track = Track {
         id,
-        title: title.unwrap_or_else(|| {
-            path.file_stem()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "Без названия".into())
-        }),
-        artist,
         codec: codec.into(),
         sample_rate_hz,
         bitrate_bps,
@@ -143,7 +134,17 @@ fn read_track(path: &Path, id: String) -> Option<Track> {
         bit_depth,
         channels,
         duration_secs: header_duration.or_else(|| positive(packet_secs)),
-    })
+        file_size_bytes,
+        ..Track::default()
+    };
+    read_tags(format.as_mut(), track_id, &mut track);
+    if track.title.is_empty() {
+        track.title = path
+            .file_stem()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Без названия".into());
+    }
+    Some(track)
 }
 
 fn source_bit_depth(codec: &str, parameters: &AudioCodecParameters) -> Option<u16> {
@@ -180,36 +181,222 @@ fn positive(seconds: f64) -> Option<f64> {
     (seconds.is_finite() && seconds > 0.0).then_some(seconds)
 }
 
-fn read_tags(format: &mut dyn FormatReader, track_id: u32) -> (Option<String>, Option<String>) {
+fn metadata_containers(
+    revision: &MetadataRevision,
+    track_id: u32,
+) -> impl Iterator<Item = &MetadataContainer> {
+    revision
+        .per_track
+        .iter()
+        .filter(move |entry| entry.track_id == u64::from(track_id))
+        .map(|entry| &entry.metadata)
+        .chain(std::iter::once(&revision.media))
+}
+
+fn read_tags(format: &mut dyn FormatReader, track_id: u32, track: &mut Track) {
     let mut metadata = format.metadata();
-    let mut title = None;
-    let mut artist = None;
+    let mut original_year = None;
     while let Some(revision) = metadata.current() {
-        let tags = revision
-            .per_track
-            .iter()
-            .filter(|entry| entry.track_id == u64::from(track_id))
-            .flat_map(|entry| &entry.metadata.tags)
-            .chain(&revision.media.tags);
-        for Tag { std, .. } in tags {
-            match std {
-                Some(StandardTag::TrackTitle(value)) if title.is_none() => {
-                    title = trimmed(value.as_str());
-                }
-                Some(StandardTag::Artist(value)) if artist.is_none() => {
-                    artist = trimmed(value.as_str());
-                }
-                _ => {}
+        for container in metadata_containers(revision, track_id) {
+            track.has_artwork |= container
+                .visuals
+                .iter()
+                .any(|visual| !visual.data.is_empty());
+            for tag in &container.tags {
+                apply_standard_tag(track, &mut original_year, tag);
+                apply_raw_tag(track, &mut original_year, tag);
+                track.has_lyrics |= lyrics_text(tag).is_some();
             }
         }
-        if (title.is_some() && artist.is_some()) || metadata.pop().is_none() {
+        if metadata.pop().is_none() {
             break;
         }
     }
-    (title, artist)
+    track.year = track.year.or(original_year);
 }
 
-fn trimmed(value: &str) -> Option<String> {
+fn apply_standard_tag(track: &mut Track, original_year: &mut Option<u32>, tag: &Tag) {
+    use StandardTag::*;
+
+    match &tag.std {
+        Some(TrackTitle(value)) if track.title.is_empty() => track.title = value.trim().into(),
+        Some(Artist(value)) if track.artist.is_none() => track.artist = tag_string(value),
+        Some(Album(value)) if track.album.is_none() => track.album = tag_string(value),
+        Some(AlbumArtist(value)) if track.album_artist.is_none() => {
+            track.album_artist = tag_string(value)
+        }
+        Some(Genre(value)) if track.genre.is_none() => track.genre = tag_string(value),
+        Some(TrackNumber(value)) if track.track_number.is_none() => {
+            track.track_number = u32::try_from(*value).ok().filter(|number| *number > 0);
+        }
+        Some(DiscNumber(value)) if track.disc_number.is_none() => {
+            track.disc_number = u32::try_from(*value).ok().filter(|number| *number > 0);
+        }
+        Some(RecordingDate(value) | ReleaseDate(value)) if track.year.is_none() => {
+            track.year = parse_year(value);
+        }
+        Some(RecordingYear(value) | ReleaseYear(value)) if track.year.is_none() => {
+            track.year = (1000..=2999).contains(value).then_some(u32::from(*value));
+        }
+        Some(OriginalRecordingDate(value) | OriginalReleaseDate(value))
+            if original_year.is_none() =>
+        {
+            *original_year = parse_year(value);
+        }
+        Some(OriginalRecordingYear(value) | OriginalReleaseYear(value))
+            if original_year.is_none() =>
+        {
+            *original_year = (1000..=2999).contains(value).then_some(u32::from(*value));
+        }
+        Some(ReplayGainTrackGain(value)) if track.replaygain_track_db.is_none() => {
+            track.replaygain_track_db = parse_gain(value);
+        }
+        Some(ReplayGainAlbumGain(value)) if track.replaygain_album_db.is_none() => {
+            track.replaygain_album_db = parse_gain(value);
+        }
+        _ => {}
+    }
+}
+
+fn apply_raw_tag(track: &mut Track, original_year: &mut Option<u32>, tag: &Tag) {
+    let text = || raw_text(&tag.raw.value).and_then(|text| tag_string(&text));
+    let number = || raw_text(&tag.raw.value).and_then(|text| parse_number(&text));
+    let year = || raw_text(&tag.raw.value).and_then(|text| parse_year(&text));
+    let gain = || raw_text(&tag.raw.value).and_then(|text| parse_gain(&text));
+    match custom_key(tag).to_ascii_lowercase().as_str() {
+        "album_artist" | "albumartist" | "album artist" | "tpe2"
+            if track.album_artist.is_none() =>
+        {
+            track.album_artist = text();
+        }
+        "track" | "tracknumber" | "trck" if track.track_number.is_none() => {
+            track.track_number = number()
+        }
+        "disc" | "discnumber" | "tpos" if track.disc_number.is_none() => {
+            track.disc_number = number()
+        }
+        "date" | "year" | "tdrc" | "tyer" if track.year.is_none() => track.year = year(),
+        "originaldate" | "originalyear" if original_year.is_none() => *original_year = year(),
+        "genre" if track.genre.is_none() => track.genre = text(),
+        "replaygain_track_gain" if track.replaygain_track_db.is_none() => {
+            track.replaygain_track_db = gain();
+        }
+        "replaygain_album_gain" if track.replaygain_album_db.is_none() => {
+            track.replaygain_album_db = gain();
+        }
+        _ => {}
+    }
+}
+
+fn custom_key(tag: &Tag) -> &str {
+    if tag.raw.key.eq_ignore_ascii_case("TXXX") {
+        if let Some(description) = tag
+            .raw
+            .sub_fields
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find_map(|field| match &field.value {
+                RawValue::String(text) if field.field.eq_ignore_ascii_case("description") => {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+        {
+            return description;
+        }
+    }
+    tag.raw
+        .key
+        .strip_prefix("com.apple.iTunes:")
+        .unwrap_or(&tag.raw.key)
+}
+
+fn raw_text(value: &RawValue) -> Option<Cow<'_, str>> {
+    match value {
+        RawValue::String(text) => Some(Cow::Borrowed(text)),
+        RawValue::StringList(texts) => texts
+            .iter()
+            .find(|text| !text.trim().is_empty())
+            .map(|text| Cow::Borrowed(text.as_str())),
+        RawValue::UnsignedInt(_) | RawValue::SignedInt(_) | RawValue::Float(_) => {
+            Some(Cow::Owned(value.to_string()))
+        }
+        _ => None,
+    }
+}
+
+fn lyrics_text(tag: &Tag) -> Option<&str> {
+    let text = match &tag.std {
+        Some(StandardTag::Lyrics(text)) => text.as_str(),
+        _ if is_lyrics_tag(custom_key(tag)) => match &tag.raw.value {
+            RawValue::String(text) => text.as_str(),
+            RawValue::StringList(texts) => texts.iter().find(|text| !text.trim().is_empty())?,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let text = text.trim();
+    (!text.is_empty()).then_some(text)
+}
+
+fn find_embedded<T>(path: &Path, find: impl Fn(&MetadataContainer) -> Option<T>) -> Option<T> {
+    let mut format = open_format(path).ok()?;
+    let track_id = audio_track(format.as_ref())?.0.id;
+    let mut metadata = format.metadata();
+    while let Some(revision) = metadata.current() {
+        if let Some(found) = metadata_containers(revision, track_id).find_map(&find) {
+            return Some(found);
+        }
+        if metadata.pop().is_none() {
+            break;
+        }
+    }
+    None
+}
+
+pub(super) fn extract_embedded_artwork(path: &Path) -> Result<Option<(String, Vec<u8>)>, String> {
+    const MAX_ARTWORK_BYTES: usize = 512 * 1024;
+    Ok(find_embedded(path, |container| {
+        container.visuals.iter().find_map(|visual| {
+            if visual.data.is_empty() || visual.data.len() > MAX_ARTWORK_BYTES {
+                return None;
+            }
+            Some((artwork_mime(visual)?.into(), visual.data.to_vec()))
+        })
+    }))
+}
+
+fn artwork_mime(visual: &Visual) -> Option<&'static str> {
+    let bytes = &visual.data;
+    if bytes.starts_with(&[0xff, 0xd8]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        Some("image/webp")
+    } else {
+        match visual.media_type.as_deref()?.to_ascii_lowercase().as_str() {
+            "image/jpeg" | "image/jpg" => Some("image/jpeg"),
+            "image/png" => Some("image/png"),
+            "image/webp" => Some("image/webp"),
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn extract_embedded_lyrics(path: &Path) -> Result<Option<String>, String> {
+    Ok(find_embedded(path, |container| {
+        container
+            .tags
+            .iter()
+            .filter_map(lyrics_text)
+            .find(|text| text.len() <= MAX_LYRICS_BYTES)
+            .map(str::to_owned)
+    }))
+}
+
+fn tag_string(value: &str) -> Option<String> {
     let value = value.trim();
     (!value.is_empty()).then(|| value.to_owned())
 }

@@ -73,7 +73,35 @@ pub trait DriveAuth: Send + Sync {
     fn invalidate(&self);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadPhase {
+    Queued,
+    Downloading,
+    Verified,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DownloadTrack {
+    pub id: String,
+    pub name: String,
+    pub phase: DownloadPhase,
+    pub received_bytes: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(Default, Debug, Serialize)]
+pub struct DownloadPage {
+    pub offset: usize,
+    pub total: usize,
+    pub verified: usize,
+    pub tracks: Vec<DownloadTrack>,
+}
+
 pub trait DriveRemote: Send + Sync {
+    fn downloads(&self, _offset: Option<usize>, _limit: usize) -> DownloadPage {
+        DownloadPage::default()
+    }
     fn folders(&self, parent: &str) -> Result<Vec<DriveItem>, String>;
     fn ensure_writable_folder(&self) -> Result<DriveItem, String>;
     fn writable_folder(&self) -> Option<DriveItem> {
