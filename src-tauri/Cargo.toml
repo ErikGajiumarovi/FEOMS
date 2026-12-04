@@ -52,7 +52,7 @@ libc = "0.2"
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_WindowsProgramming", "Wdk_Storage_FileSystem"] }
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
-dirs = "6"
+dirs = "7"
 libloading = "0.8"
 open = "5"
 
