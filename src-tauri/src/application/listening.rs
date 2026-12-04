@@ -46,13 +46,6 @@ pub trait ListeningStore: Send + Sync {
         self.history(offset, limit)
     }
 
-    fn export_history(&self, query: Option<&str>) -> Result<ListeningHistory, String> {
-        let mut history = self.history_filtered(0, u32::MAX, query)?;
-        history.total_ms = history.entries.iter().map(|entry| entry.listened_ms).sum();
-        history.total_sessions = history.entries.len() as u64;
-        Ok(history)
-    }
-
     fn stats(&self, days: Option<u32>, _limit: u32) -> Result<ListeningStats, String> {
         Ok(ListeningStats {
             period_days: days,
@@ -68,7 +61,7 @@ pub trait ListeningStore: Send + Sync {
         Ok(false)
     }
 
-    fn clear_history(&self) -> Result<u64, String> {
-        Ok(0)
+    fn session_deleted(&self, _session_id: &str) -> Result<bool, String> {
+        Ok(false)
     }
 }

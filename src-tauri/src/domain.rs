@@ -106,11 +106,8 @@ pub struct Playback {
     pub error: Option<String>,
     pub volume: f64,
     pub muted: bool,
-    pub speed: f64,
     pub repeat_mode: RepeatMode,
     pub shuffle: bool,
-    pub ab_loop: Option<AbLoop>,
-    pub sleep_timer: Option<SleepTimerState>,
     pub queue_len: usize,
     pub can_next: bool,
     pub can_previous: bool,
@@ -130,11 +127,8 @@ impl Default for Playback {
             error: None,
             volume: 1.0,
             muted: false,
-            speed: 1.0,
             repeat_mode: RepeatMode::default(),
             shuffle: false,
-            ab_loop: None,
-            sleep_timer: None,
             queue_len: 0,
             can_next: false,
             can_previous: false,
@@ -225,18 +219,6 @@ pub enum SortDirection {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct AbLoop {
-    pub start_secs: f64,
-    pub end_secs: Option<f64>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SleepTimerState {
-    pub remaining_secs: Option<u64>,
-    pub after_current_track: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PlaybackContextInfo {
     pub kind: PlaybackContextKind,
     pub id: Option<String>,
@@ -296,16 +278,6 @@ pub struct Playlist {
     pub created_at: u64,
     pub updated_at: u64,
     pub items: Vec<PlaylistItem>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Bookmark {
-    pub id: String,
-    pub source_key: String,
-    pub track_id: String,
-    pub position_secs: f64,
-    pub label: String,
-    pub created_at: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -508,7 +480,6 @@ impl EqualizerSettings {
 pub struct AudioSettings {
     pub volume: f64,
     pub muted: bool,
-    pub speed: f64,
     pub repeat_mode: RepeatMode,
     pub shuffle: bool,
     pub replay_gain: ReplayGainMode,
@@ -520,7 +491,6 @@ impl Default for AudioSettings {
         Self {
             volume: 1.0,
             muted: false,
-            speed: 1.0,
             repeat_mode: RepeatMode::Off,
             shuffle: false,
             replay_gain: ReplayGainMode::Off,
@@ -533,7 +503,6 @@ impl AudioSettings {
     pub fn sanitized(&self) -> Self {
         Self {
             volume: sanitized_volume(self.volume),
-            speed: sanitized_speed(self.speed),
             equalizer: self.equalizer.sanitized(),
             ..self.clone()
         }
@@ -545,14 +514,6 @@ pub(crate) fn sanitized_volume(volume: f64) -> f64 {
         1.0
     } else {
         volume.clamp(0.0, 1.0)
-    }
-}
-
-pub(crate) fn sanitized_speed(speed: f64) -> f64 {
-    if speed.is_nan() {
-        1.0
-    } else {
-        speed.clamp(0.5, 2.0)
     }
 }
 
@@ -730,7 +691,6 @@ mod tests {
             defaults
         );
         assert_eq!(defaults.volume, 1.0);
-        assert_eq!(defaults.speed, 1.0);
         assert_eq!(defaults.repeat_mode, RepeatMode::Off);
         assert_eq!(defaults.replay_gain, ReplayGainMode::Off);
         assert!(!defaults.equalizer.enabled);
@@ -753,7 +713,6 @@ mod tests {
         assert!(EqualizerSettings::preset_bands("unknown").is_none());
         let settings = AudioSettings {
             volume: -0.8,
-            speed: 5.0,
             muted: true,
             replay_gain: ReplayGainMode::Album,
             equalizer: EqualizerSettings {
@@ -775,7 +734,7 @@ mod tests {
             ..defaults
         }
         .sanitized();
-        assert_eq!((settings.volume, settings.speed), (0.0, 2.0));
+        assert_eq!(settings.volume, 0.0);
         assert!(settings.muted && settings.equalizer.enabled);
         assert_eq!(settings.equalizer.preset, "custom");
         assert_eq!(
@@ -783,8 +742,6 @@ mod tests {
             [0., 0., 0., -12., 12., 1., -1., 0., 0., 0.]
         );
         assert_eq!(sanitized_volume(f64::NAN), 1.0);
-        assert_eq!(sanitized_speed(f64::NAN), 1.0);
-        assert_eq!(sanitized_speed(-1.0), 0.5);
         assert_eq!(sanitized_volume(4.0), 1.0);
     }
 
@@ -804,7 +761,6 @@ mod tests {
             }
         );
         assert_eq!(playback.volume, 1.0);
-        assert_eq!(playback.speed, 1.0);
         assert_eq!(json!(RepeatMode::One), "one");
         assert_eq!(json!(ReplayGainMode::Track), "track");
         assert_eq!(json!(SmartPlaylistKind::HiResLossless), "hi_res_lossless");

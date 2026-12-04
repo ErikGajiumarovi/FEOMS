@@ -27,16 +27,20 @@ struct Backend {
     attempts: Vec<String>,
     volume: f64,
     muted: bool,
-    speed: f64,
     dsp: Vec<(f64, EqualizerSettings)>,
     reject_dsp: bool,
     reject_volume: bool,
     reject_volume_restore: bool,
+    system_volume: bool,
 }
 
 struct TestAudio(Arc<Mutex<Backend>>);
 
 impl Audio for TestAudio {
+    fn supports_app_volume(&self) -> bool {
+        !self.0.lock().unwrap().system_volume
+    }
+
     fn play(&mut self, id: &str, _: &Path) -> Result<(), String> {
         let mut backend = self.0.lock().unwrap();
         backend.attempts.push(id.into());
@@ -104,11 +108,6 @@ impl Audio for TestAudio {
 
     fn set_muted(&mut self, muted: bool) -> Result<(), String> {
         self.0.lock().unwrap().muted = muted;
-        Ok(())
-    }
-
-    fn set_speed(&mut self, speed: f64) -> Result<(), String> {
-        self.0.lock().unwrap().speed = speed;
         Ok(())
     }
 
@@ -209,17 +208,6 @@ impl ListeningStore for TestHistory {
         let before = entries.len();
         entries.retain(|entry| entry.session_id != session_id);
         Ok(entries.len() < before)
-    }
-
-    fn clear_history(&self) -> Result<u64, String> {
-        let mut entries = self.checkpoints.lock().unwrap();
-        let count = entries
-            .iter()
-            .map(|entry| &entry.session_id)
-            .collect::<HashSet<_>>()
-            .len();
-        entries.clear();
-        Ok(count as u64)
     }
 }
 
@@ -536,12 +524,7 @@ fn play_rejects_a_source_key_from_a_different_folder_with_the_same_track_id() {
     let player = Player::new(&["01.flac", "02.flac"]);
     let queue = player.add_next(&["01.flac"], QueueInsertPosition::End);
     let source_a = queue.up_next[0].source_key.clone();
-    player
-        .service
-        .execute(Command::SetFolder {
-            path: "second".into(),
-        })
-        .unwrap();
+    player.service.replace_test_collection("second").unwrap();
     let playing = player.play("02.flac");
     assert_eq!(
         player
@@ -570,12 +553,7 @@ fn source_change_cancels_the_old_queue_and_keeps_same_named_tracks_distinct() {
     let player = Player::new(&["one", "two"]);
     player.play("one");
     player.finish(1.0);
-    player
-        .service
-        .execute(Command::SetFolder {
-            path: "second".into(),
-        })
-        .unwrap();
+    player.service.replace_test_collection("second").unwrap();
     assert_eq!(player.command(Command::State).phase, Phase::Stopped);
     assert_eq!(player.audio.lock().unwrap().attempts, ["one"]);
     player.play("one");
@@ -804,6 +782,49 @@ fn volume_and_mute_persist_across_restart_and_do_not_interrupt_playback() {
     assert_eq!(next.track_id.as_deref(), Some("next"));
     assert_eq!(next.volume, 0.35);
     assert!(!next.muted);
+}
+
+#[test]
+fn system_volume_backends_ignore_old_app_attenuation_and_keep_other_audio_settings() {
+    let profile = tempfile::tempdir().unwrap();
+    let db = Arc::new(crate::DeviceDatabase::open(profile.path()).unwrap());
+    let stored = AudioSettings {
+        volume: 0.15,
+        muted: true,
+        repeat_mode: RepeatMode::All,
+        ..AudioSettings::default()
+    };
+    db.save_audio_settings(&stored).unwrap();
+    let audio = Arc::new(Mutex::new(Backend {
+        system_volume: true,
+        reject_volume: true,
+        ..Backend::default()
+    }));
+    let service = Service::with_stores(
+        Box::new(TestCollection(Library::default())),
+        Box::new(TestAudio(audio.clone())),
+        None,
+        db.clone(),
+        db.clone(),
+    )
+    .unwrap();
+    let Reply::AudioSettings(settings) = service.execute(Command::GetAudioSettings).unwrap() else {
+        panic!("expected audio settings");
+    };
+    assert_eq!(settings.volume, 1.0);
+    assert!(!settings.muted);
+    assert_eq!(settings.repeat_mode, RepeatMode::All);
+    for command in [
+        Command::SetVolume { volume: 0.5 },
+        Command::SetMuted { muted: true },
+    ] {
+        assert!(service
+            .execute(command)
+            .err()
+            .unwrap()
+            .contains("средствами устройства"));
+    }
+    assert_eq!(db.load_audio_settings().unwrap(), stored);
 }
 
 #[test]
@@ -1051,12 +1072,7 @@ fn queue_skips_unavailable_items_and_isolated_source_switch_clears_queue() {
     assert_eq!(player.command(Command::State).queue_len, 0);
 
     player.add_next(&["a"], QueueInsertPosition::End);
-    player
-        .service
-        .execute(Command::SetFolder {
-            path: "other".into(),
-        })
-        .unwrap();
+    player.service.replace_test_collection("other").unwrap();
     let state = player.command(Command::State);
     assert_eq!(state.phase, Phase::Stopped);
     assert!(!state.can_next);
@@ -1148,244 +1164,6 @@ fn queue_play_context_index_jumps_to_the_exact_occurrence() {
 }
 
 #[test]
-fn ab_loop_observes_only_played_audio_and_clears_on_navigation_or_stop() {
-    let player = Player::new(&["a", "b"]);
-    player.play("a");
-    player.command(Command::SetAbLoop {
-        start_secs: Some(2.0),
-        end_secs: Some(8.0),
-    });
-    player.position(8.5);
-    let snapshot = player
-        .service
-        .observe_playback(player.last_checkpoint() + CHECKPOINT_INTERVAL)
-        .unwrap();
-    assert_eq!(snapshot.playback.position_secs, 2.0);
-    assert_eq!(player.checkpoints().last().unwrap().listened_ms, 8_000);
-    assert!(snapshot.playback.ab_loop.is_some());
-
-    player.position(4.5);
-    let next = player.command(Command::Next);
-    assert!(next.ab_loop.is_none());
-    assert_eq!(player.checkpoints().last().unwrap().listened_ms, 10_500);
-    for (start_secs, end_secs) in [
-        (Some(-1.0), None),
-        (Some(1.0), Some(1.05)),
-        (Some(1.0), Some(21.0)),
-    ] {
-        assert!(player
-            .service
-            .execute(Command::SetAbLoop {
-                start_secs,
-                end_secs
-            })
-            .is_err());
-    }
-    player.command(Command::Pause);
-    player.command(Command::SetAbLoop {
-        start_secs: Some(1.0),
-        end_secs: None,
-    });
-    assert!(player.command(Command::Stop).ab_loop.is_none());
-    assert!(player
-        .service
-        .execute(Command::SetAbLoop {
-            start_secs: Some(1.0),
-            end_secs: None
-        })
-        .is_err());
-}
-
-#[test]
-fn sleep_timer_stops_at_eof_or_pauses_and_resumes_with_the_loop() {
-    let player = Player::new(&["a", "b"]);
-    player.play("a");
-    player.command(Command::SetRepeatMode {
-        mode: RepeatMode::One,
-    });
-    player.add_next(&["b"], QueueInsertPosition::Next);
-    player.command(Command::SetSleepTimer {
-        minutes: None,
-        after_current_track: true,
-    });
-    player.finish(20.0);
-    let stopped = player
-        .service
-        .observe_playback(Instant::now())
-        .unwrap()
-        .playback;
-    assert_eq!(stopped.phase, Phase::Stopped);
-    assert_eq!(stopped.queue_len, 1);
-    assert!(stopped.sleep_timer.is_none());
-    assert_eq!(stopped.last_position_secs, Some(20.0));
-    assert_eq!(player.checkpoints().last().unwrap().listened_ms, 20_000);
-    assert_eq!(player.audio.lock().unwrap().attempts, ["a"]);
-
-    player.play("a");
-    player.command(Command::SetAbLoop {
-        start_secs: Some(1.0),
-        end_secs: Some(8.0),
-    });
-    let timer = player.command(Command::SetSleepTimer {
-        minutes: Some(1),
-        after_current_track: false,
-    });
-    assert_eq!(timer.sleep_timer.unwrap().remaining_secs, Some(60));
-    player.position(6.25);
-    let due = player.last_checkpoint() + Duration::from_secs(60);
-    let paused = player.service.observe_playback(due).unwrap().playback;
-    assert_eq!(paused.phase, Phase::Paused);
-    assert_eq!(paused.track_id.as_deref(), Some("a"));
-    assert_eq!(paused.position_secs, 6.25);
-    assert!(paused.sleep_timer.is_none() && paused.ab_loop.is_some());
-    assert_eq!(paused.last_position_secs, Some(6.25));
-    assert_eq!(player.checkpoints().last().unwrap().listened_ms, 6_250);
-    assert_eq!(
-        player
-            .service
-            .user_data
-            .load_resume_state()
-            .unwrap()
-            .unwrap()
-            .position_secs,
-        6.25
-    );
-    let resumed = player.command(Command::Resume);
-    assert_eq!(resumed.phase, Phase::Playing);
-    assert_eq!(resumed.track_id, paused.track_id);
-    assert_eq!(resumed.ab_loop, paused.ab_loop);
-    assert_eq!(resumed.position_secs, paused.position_secs);
-    assert_eq!(player.queue(Command::GetQueue).current_index, Some(0));
-}
-
-#[test]
-fn sleep_timer_rejects_combined_minutes_and_after_current_track() {
-    let player = Player::new(&["a"]);
-    player.play("a");
-    let before = player.command(Command::SetSleepTimer {
-        minutes: None,
-        after_current_track: true,
-    });
-    let error = player
-        .service
-        .execute(Command::SetSleepTimer {
-            minutes: Some(10),
-            after_current_track: true,
-        })
-        .err()
-        .unwrap();
-    assert_eq!(
-        error,
-        "Выберите либо таймер в минутах, либо остановку после текущего трека."
-    );
-    assert_eq!(player.command(Command::State), before);
-}
-
-#[test]
-fn ab_loop_with_b_at_eof_restarts_before_advancing() {
-    assert_ab_loop_restarts_at_eof(20.0, 1.0);
-}
-
-#[test]
-fn ab_loop_with_b_near_eof_at_double_speed_restarts_before_advancing() {
-    assert_ab_loop_restarts_at_eof(19.9, 2.0);
-}
-
-fn assert_ab_loop_restarts_at_eof(end_secs: f64, speed: f64) {
-    let player = Player::new(&["a", "b"]);
-    player.play("a");
-    player.add_next(&["b"], QueueInsertPosition::Next);
-    player.command(Command::SetPlaybackSpeed { speed });
-    let looped = player.command(Command::SetAbLoop {
-        start_secs: Some(3.0),
-        end_secs: Some(end_secs),
-    });
-    player.position(19.6);
-    player.command(Command::State);
-    player.finish(20.0);
-    let restarted = player.command(Command::State);
-    assert_eq!(restarted.phase, Phase::Playing);
-    assert_eq!(restarted.track_id.as_deref(), Some("a"));
-    assert_eq!(restarted.position_secs, 3.0);
-    assert_eq!(restarted.ab_loop, looped.ab_loop);
-    assert_eq!(restarted.queue_len, 1);
-    assert_eq!(player.audio.lock().unwrap().attempts, ["a", "a"]);
-}
-
-#[test]
-fn ab_loop_eof_restarts_keep_one_cumulative_listening_session() {
-    let player = Player::new(&["a"]);
-    player.play("a");
-    player.command(Command::SetAbLoop {
-        start_secs: Some(3.0),
-        end_secs: Some(20.0),
-    });
-    let session = player.active_session_id();
-    for _ in 0..3 {
-        player.finish(20.0);
-        let playback = player.command(Command::State);
-        assert_eq!(playback.position_secs, 3.0);
-        assert_eq!(playback.phase, Phase::Playing);
-        assert_eq!(player.active_session_id(), session);
-        player.command(Command::Resume); // Force a checkpoint between loop iterations.
-    }
-    player.position(4.0);
-    player.command(Command::Stop);
-    let history = player.checkpoints();
-    assert!(history.iter().all(|entry| entry.session_id == session));
-    assert_eq!(
-        history
-            .iter()
-            .map(|entry| entry.listened_ms)
-            .collect::<Vec<_>>(),
-        [20_000, 37_000, 54_000, 55_000]
-    );
-}
-
-#[test]
-fn ab_loop_eof_restart_stops_the_decoder_when_its_seek_fails() {
-    let player = Player::new(&["a", "b"]);
-    player.play("a");
-    player.command(Command::SetAbLoop {
-        start_secs: Some(3.0),
-        end_secs: Some(20.0),
-    });
-    player.audio.lock().unwrap().reject_seek = true;
-    player.finish(20.0);
-    let playback = player.command(Command::State);
-    assert_eq!(playback.phase, Phase::Error);
-    assert_eq!(playback.error.as_deref(), Some("seek rejected"));
-    assert_eq!(player.command(Command::State).phase, Phase::Error);
-    let audio = player.audio.lock().unwrap();
-    assert_eq!(audio.attempts, ["a", "a"]);
-    assert_eq!(audio.state.phase, Phase::Stopped);
-    assert!(audio.state.track_id.is_none());
-    let session = lock(&player.service.session).unwrap();
-    assert!(session.playing_root.is_none());
-    assert!(session.transport.listening.is_none());
-}
-
-#[test]
-fn ab_loop_restart_budget_preserves_the_queue_when_the_decoder_ends_immediately() {
-    let player = Player::new(&["a", "b"]);
-    player.play("a");
-    player.add_next(&["b"], QueueInsertPosition::Next);
-    player.command(Command::SetAbLoop {
-        start_secs: Some(3.0),
-        end_secs: Some(20.0),
-    });
-    player.audio.lock().unwrap().instant_end = true;
-    player.finish(20.0);
-    let stopped = player.command(Command::State);
-    assert_eq!(stopped.phase, Phase::Stopped);
-    assert_eq!(stopped.queue_len, 1);
-    assert_eq!(
-        player.audio.lock().unwrap().attempts,
-        ["a"; MAX_IMMEDIATE_TRANSITIONS + 1]
-    );
-}
-
-#[test]
 fn shuffle_uses_the_context_cursor_while_a_queue_item_plays() {
     let player = Player::new(&["a", "b", "c", "d"]);
     player.play("b");
@@ -1435,14 +1213,16 @@ fn queue_moves_relative_to_the_live_item_position_and_rejects_stale_revisions() 
 }
 
 #[test]
-fn clear_history_baselines_the_active_session_at_the_live_playhead() {
+fn delete_history_entry_baselines_the_active_session_at_the_live_playhead() {
     let player = Player::new(&["a"]);
     player.play("a");
     let first_id = player.active_session_id();
     player.position(5.0);
     player
         .service
-        .execute(Command::ClearListeningHistory)
+        .execute(Command::DeleteHistoryEntry {
+            session_id: first_id.clone(),
+        })
         .unwrap();
     let new_id = player.active_session_id();
     assert_ne!(first_id, new_id);
@@ -1455,32 +1235,7 @@ fn clear_history_baselines_the_active_session_at_the_live_playhead() {
 }
 
 #[test]
-fn explicit_play_wins_over_an_expired_timer_and_stale_eof() {
-    let player = Player::new(&["a", "b"]);
-    player.play("a");
-    player.command(Command::SetSleepTimer {
-        minutes: Some(1),
-        after_current_track: false,
-    });
-    lock(&player.service.session)
-        .unwrap()
-        .transport
-        .sleep_timer
-        .as_mut()
-        .unwrap()
-        .deadline = Some(Instant::now());
-    player.finish(4.0);
-    let playing = player.play("b");
-    assert_eq!(playing.track_id.as_deref(), Some("b"));
-    assert_eq!(playing.phase, Phase::Playing);
-    let paused = player.command(Command::State);
-    assert_eq!(paused.phase, Phase::Paused);
-    assert_eq!(paused.track_id.as_deref(), Some("b"));
-    assert_eq!(player.checkpoints()[0].listened_ms, 4_000);
-}
-
-#[test]
-fn speed_tracks_wall_time_and_dsp_applies_on_track_start_and_live_changes() {
+fn dsp_applies_on_track_start_and_live_changes() {
     let player = Player::new(&["a", "b"]);
     {
         let mut session = lock(&player.service.session).unwrap();
@@ -1497,11 +1252,6 @@ fn speed_tracks_wall_time_and_dsp_applies_on_track_start_and_live_changes() {
         .unwrap();
     player.play("a");
     assert_eq!(player.audio.lock().unwrap().dsp.last().unwrap().0, -8.0);
-    player.position(2.0);
-    let speed = player.command(Command::SetPlaybackSpeed { speed: 2.0 });
-    assert_eq!(speed.speed, 2.0);
-    assert_eq!(player.audio.lock().unwrap().speed, 2.0);
-    assert_eq!(player.checkpoints().last().unwrap().listened_ms, 2_000);
     player.position(6.0);
     player
         .service
@@ -1509,7 +1259,7 @@ fn speed_tracks_wall_time_and_dsp_applies_on_track_start_and_live_changes() {
             mode: ReplayGainMode::Track,
         })
         .unwrap();
-    assert_eq!(player.checkpoints().last().unwrap().listened_ms, 4_000);
+    assert_eq!(player.checkpoints().last().unwrap().listened_ms, 6_000);
     assert_eq!(player.audio.lock().unwrap().dsp.last().unwrap().0, -4.0);
     player
         .service
@@ -1531,7 +1281,6 @@ fn speed_tracks_wall_time_and_dsp_applies_on_track_start_and_live_changes() {
         })
         .is_err());
     let settings = player.service.user_data.load_audio_settings().unwrap();
-    assert_eq!(settings.speed, 2.0);
     assert_eq!(settings.replay_gain, ReplayGainMode::Track);
     assert!(settings.equalizer.enabled);
     player.audio.lock().unwrap().reject_dsp = false;
@@ -1573,12 +1322,7 @@ fn saved_resume_position_is_source_scoped_and_used_after_restart() {
         Some(11.25)
     );
 
-    player
-        .service
-        .execute(Command::SetFolder {
-            path: "second".into(),
-        })
-        .unwrap();
+    player.service.replace_test_collection("second").unwrap();
     let stopped = player.command(Command::State);
     assert!(stopped.last_track_id.is_none() && stopped.last_position_secs.is_none());
     assert!(player.service.execute(Command::ResumeLastPlayback).is_err());
@@ -1708,38 +1452,6 @@ fn history_mutations_discard_failed_retries_and_rotate_active_sessions() {
     player.position(2.25);
     player.command(Command::Pause);
     assert_eq!(player.checkpoints().last().unwrap().listened_ms, 1_000);
-
-    player.command(Command::Resume);
-    *player.history.failures.lock().unwrap() = 1;
-    player.position(2.75);
-    player.command(Command::Previous);
-    assert_eq!(
-        lock(&player.service.session)
-            .unwrap()
-            .transport
-            .pending
-            .len(),
-        1
-    );
-    let fourth_id = player.active_session_id();
-    assert!(matches!(
-        player
-            .service
-            .execute(Command::ClearListeningHistory)
-            .unwrap(),
-        Reply::Cleared(1)
-    ));
-    let fifth_id = player.active_session_id();
-    assert_ne!(fourth_id, fifth_id);
-    player.finish(0.75);
-    assert_eq!(
-        player.command(Command::State).track_id.as_deref(),
-        Some("b")
-    );
-    let checkpoints = player.checkpoints();
-    assert_eq!(checkpoints.len(), 1);
-    assert_eq!(checkpoints[0].session_id, fifth_id);
-    assert_eq!(checkpoints[0].listened_ms, 750);
 }
 
 #[test]
@@ -1773,11 +1485,10 @@ fn queued_decode_errors_report_the_track_that_failed() {
 }
 
 #[test]
-fn persisted_speed_and_dsp_start_up_and_dsp_save_failure_restores_previous_gain() {
+fn persisted_dsp_starts_up_and_dsp_save_failure_restores_previous_gain() {
     let profile = tempfile::tempdir().unwrap();
     let db = Arc::new(crate::DeviceDatabase::open(profile.path()).unwrap());
     let initial = AudioSettings {
-        speed: 1.25,
         replay_gain: ReplayGainMode::Album,
         equalizer: EqualizerSettings {
             enabled: true,
@@ -1805,7 +1516,6 @@ fn persisted_speed_and_dsp_start_up_and_dsp_save_failure_restores_previous_gain(
     .unwrap();
     {
         let backend = audio.lock().unwrap();
-        assert_eq!(backend.speed, 1.25);
         assert_eq!(backend.dsp, [(0.0, initial.equalizer.clone())]);
     }
     service

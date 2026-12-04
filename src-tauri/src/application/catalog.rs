@@ -4,7 +4,7 @@ use super::{
     playback::{
         find_track, source_prefix, track_source_key, PlaybackContext, PlaybackEvent, QueuedTrack,
     },
-    store::{validate_position, ItemMove, StoredPlaylist, StoredPlaylistItem, UNKNOWN_PLAYLIST},
+    store::{ItemMove, StoredPlaylist, StoredPlaylistItem, UNKNOWN_PLAYLIST},
     Command, Reply, Service, Session,
 };
 use crate::{domain::*, search::search_text};
@@ -74,13 +74,6 @@ impl Service {
                 session.transport.discard_history(Some(&session_id));
                 Ok(Reply::Deleted(deleted))
             }
-            Command::ClearListeningHistory => {
-                let mut session = lock(&self.session)?;
-                self.reconcile_playback(&mut session, PlaybackEvent::Observe, Instant::now())?;
-                let deleted = self.history.clear_history()?;
-                session.transport.discard_history(None);
-                Ok(Reply::Cleared(deleted))
-            }
             Command::SetFavorite { .. } | Command::ToggleFavorite { .. } => {
                 self.favorite_command(command)
             }
@@ -106,17 +99,6 @@ impl Service {
 
     fn library_snapshot(&self) -> Result<Arc<Library>, String> {
         Ok(Arc::clone(&lock(&self.session)?.library))
-    }
-
-    pub fn export_listening_history(
-        &self,
-        query: Option<&str>,
-    ) -> Result<ListeningHistory, String> {
-        let library = self.library_snapshot()?;
-        Ok(resolve_history(
-            &library,
-            self.history.export_history(query)?,
-        ))
     }
 
     fn queue_command(&self, session: &mut Session, command: Command) -> Result<Reply, String> {
@@ -192,17 +174,16 @@ impl Service {
 
     fn favorite_command(&self, command: Command) -> Result<Reply, String> {
         let mut session = lock(&self.session)?;
-        let (id, favorite) = match command {
-            Command::SetFavorite { track_id, favorite } => (track_id, Some(favorite)),
-            Command::ToggleFavorite { track_id } => (track_id, None),
+        let (id, favorite, request_id) = match command {
+            Command::SetFavorite { track_id, favorite } => (track_id, Some(favorite), None),
+            Command::ToggleFavorite {
+                track_id,
+                request_id,
+            } => (track_id, None, request_id),
             _ => unreachable!("favorite command"),
         };
         let source_key = indexed_source_key(&session.library, &id)?;
-        let favorite = match favorite {
-            Some(favorite) => favorite,
-            None => !self.user_data.is_favorite(&source_key)?,
-        };
-        let added_at = if favorite {
+        let added_at = if favorite != Some(false) {
             self.user_data
                 .list_favorites()?
                 .first()
@@ -212,10 +193,13 @@ impl Service {
         } else {
             now_millis()
         };
-        let favorite = self
-            .user_data
-            .set_favorite(&source_key, favorite, added_at)?;
-        session.refresh_current_favorite(&source_key, favorite);
+        let favorite = match favorite {
+            Some(value) => self.user_data.set_favorite(&source_key, value, added_at)?,
+            None => self
+                .user_data
+                .toggle_favorite(&source_key, added_at, request_id.as_deref())?,
+        };
+        session.refresh_current_favorite(&source_key, self.user_data.is_favorite(&source_key)?);
         Ok(Reply::Favorite(favorite))
     }
 
@@ -243,6 +227,7 @@ impl Service {
                 sort_dir,
                 offset,
                 limit,
+                around_track_id,
             } => {
                 let matches = self.query_library(
                     library,
@@ -260,8 +245,10 @@ impl Service {
                     },
                 )?;
                 let total = matches.len();
-                let offset = offset.unwrap_or(0) as usize;
                 let limit = page_limit(limit) as usize;
+                let offset = around_track_id
+                    .and_then(|id| matches.iter().position(|track| track.id == id))
+                    .map_or(offset.unwrap_or(0) as usize, |index| index / limit * limit);
                 let tracks: Vec<_> = matches
                     .into_iter()
                     .skip(offset)
@@ -276,47 +263,6 @@ impl Service {
                     limit,
                     next_offset: (end < total).then_some(end),
                 }))
-            }
-            Command::ListBookmarks { track_id } => {
-                let key = track_id
-                    .as_deref()
-                    .map(|id| indexed_source_key(library, id))
-                    .transpose()?;
-                let index = SourceIndex::new(library);
-                let bookmarks = self
-                    .user_data
-                    .list_bookmarks(key.as_deref())?
-                    .into_iter()
-                    .filter_map(|mut bookmark| {
-                        bookmark.track_id = index.by_key.get(&bookmark.source_key)?.id.clone();
-                        Some(bookmark)
-                    })
-                    .collect();
-                Ok(Reply::Bookmarks(bookmarks))
-            }
-            Command::AddBookmark {
-                track_id,
-                position_secs,
-                label,
-            } => {
-                validate_position(position_secs)?;
-                let track = find_track(library, &track_id)?;
-                if track.duration_secs.is_some_and(|end| position_secs > end) {
-                    return Err("Позиция закладки за пределами трека.".into());
-                }
-                let bookmark = Bookmark {
-                    source_key: indexed_source_key(library, &track_id)?,
-                    id: Uuid::new_v4().to_string(),
-                    track_id,
-                    position_secs,
-                    label: label.trim().into(),
-                    created_at: now_unix(),
-                };
-                self.user_data.add_bookmark(&bookmark)?;
-                Ok(Reply::Bookmark(bookmark))
-            }
-            Command::DeleteBookmark { id } => {
-                self.user_data.delete_bookmark(&id).map(Reply::Deleted)
             }
             other => self.playlist_command(library, other),
         }
@@ -740,11 +686,6 @@ impl Service {
         Ok(matches.into_iter().map(|item| item.track).collect())
     }
 
-    pub fn resolve_track_path(&self, id: &str) -> Result<PathBuf, String> {
-        let library = self.library_snapshot()?;
-        self.resolve_from_library(&library, id)
-    }
-
     #[cfg(desktop)]
     pub(crate) fn resolve_playlist_paths(
         &self,
@@ -842,9 +783,7 @@ impl Service {
     fn track_lyrics(&self, id: &str) -> Result<Option<TrackLyrics>, String> {
         let library = self.library_snapshot()?;
         let path = self.resolve_from_library(&library, id)?;
-        let mut lyrics =
-            self.media
-                .extract_lyrics(&path, library_root(&library)?, library.drive.is_some())?;
+        let mut lyrics = self.media.extract_lyrics(&path, library_root(&library)?)?;
         if let Some(lyrics) = &mut lyrics {
             lyrics.track_id = id.into();
         }
@@ -900,17 +839,8 @@ impl Service {
             }
         }
         let id = Uuid::new_v4().to_string();
-        self.user_data.create_playlist(&id, name, None, now)?;
-        if !items.is_empty() {
-            if let Err(error) = self.user_data.add_playlist_items(&id, &items, now) {
-                return match self.user_data.delete_playlist(&id) {
-                    Ok(_) => Err(error),
-                    Err(cleanup) => Err(format!(
-                        "{error}. Не удалось удалить незавершённый плейлист: {cleanup}"
-                    )),
-                };
-            }
-        }
+        self.user_data
+            .create_playlist_with_items(&id, name, None, &items, now)?;
         Ok(Reply::M3uImportReport(M3uImportReport {
             playlist_id: id,
             playlist_name: name.into(),
@@ -1507,14 +1437,8 @@ mod tests {
             Ok(Some(("image/png".into(), data)))
         }
 
-        fn extract_lyrics(
-            &self,
-            path: &Path,
-            root: &Path,
-            is_drive: bool,
-        ) -> Result<Option<TrackLyrics>, String> {
+        fn extract_lyrics(&self, path: &Path, root: &Path) -> Result<Option<TrackLyrics>, String> {
             assert!(path.starts_with(root));
-            assert!(!is_drive);
             Ok(Some(TrackLyrics {
                 track_id: String::new(),
                 synced: false,
@@ -1682,7 +1606,7 @@ mod tests {
         assert_eq!(queue["context"]["kind"], "playlist");
         assert_eq!(queue["context_tracks"], json!([SECOND, FIRST]));
 
-        app.call(json!({"op":"set_folder","path":"other"}));
+        app.service.replace_test_collection("other").unwrap();
         let playlist = app.call(json!({"op":"get_playlist","id":id}));
         assert_eq!(playlist["items"][1]["track_id"], FIRST);
         assert_eq!(playlist["items"][1]["available"], false);
@@ -1817,7 +1741,7 @@ mod tests {
         let ordered = app.call(json!({"op":"library_query","sort_by":"most_played"}));
         assert_eq!(ordered["tracks"][0]["id"], FIRST);
 
-        app.call(json!({"op":"set_folder","path":"other"}));
+        app.service.replace_test_collection("other").unwrap();
         assert_eq!(app.call(json!({"op":"get_favorites"})), json!([]));
         assert_eq!(
             app.call(json!({"op":"get_smart_playlist","kind":"unplayed"}))
@@ -1891,44 +1815,8 @@ mod tests {
     }
 
     #[test]
-    fn bookmarks_are_validated_and_resolved_only_against_the_active_source() {
-        let app = CatalogFixture::new();
-        assert!(app.try_call(json!({"op":"add_bookmark","track_id":FIRST,"position_secs":22,"label":"Outside track"})).is_err());
-        let bookmark = app.call(
-            json!({"op":"add_bookmark","track_id":FIRST,"position_secs":12.5,"label":" Chorus "}),
-        );
-        assert_eq!(bookmark["label"], "Chorus");
-        assert_eq!(bookmark["position_secs"], 12.5);
-        assert_eq!(
-            app.call(json!({"op":"list_bookmarks","track_id":FIRST})),
-            json!([bookmark])
-        );
-        assert_eq!(
-            app.call(json!({"op":"list_bookmarks","track_id":SECOND})),
-            json!([])
-        );
-        app.call(json!({"op":"set_folder","path":"other"}));
-        assert_eq!(app.call(json!({"op":"list_bookmarks"})), json!([]));
-        app.call(json!({"op":"set_folder","path":app.music}));
-        assert_eq!(app.call(json!({"op":"list_bookmarks"})), json!([bookmark]));
-        assert_eq!(
-            app.call(json!({"op":"delete_bookmark","id":bookmark["id"]})),
-            true
-        );
-        assert_eq!(
-            app.call(json!({"op":"delete_bookmark","id":bookmark["id"]})),
-            false
-        );
-    }
-
-    #[test]
     fn media_commands_validate_paths_and_cache_artwork_by_source_fingerprint() {
         let app = CatalogFixture::new();
-        assert_eq!(
-            app.service.resolve_track_path(FIRST).unwrap(),
-            app.music.join(FIRST)
-        );
-        assert!(app.service.resolve_track_path("../outside.flac").is_err());
         let metadata = app.call(json!({"op":"get_track_artwork","id":FIRST,"include_data":false}));
         assert_eq!(metadata["mime_type"], "image/png");
         assert_eq!(metadata["byte_len"], 4);
@@ -2061,7 +1949,7 @@ mod tests {
         let play_first_in = |folder: &Path, session_id, at| {
             fs::create_dir_all(folder).unwrap();
             fs::write(folder.join("01.flac"), b"cached audio").unwrap();
-            app.call(json!({"op":"set_folder","path":folder}));
+            app.service.replace_test_collection(folder).unwrap();
             let mut session = lock(&app.service.session).unwrap();
             Arc::make_mut(&mut session.library).tracks[0].id = "01.flac".into();
             drop(session);

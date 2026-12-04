@@ -2,23 +2,38 @@
 
 FEOMS is a local-first music player for desktop, Android, and iOS. It syncs original audio files from Google Drive and plays from a private on-device cache. You and your AI agent can control the same player and browse the same library.
 
+## Install on macOS
+
+On Apple silicon, install the playback dependencies with `brew install mpv ffmpeg`. Once a stable [GitHub release](https://github.com/ErikGajiumarovi/FEOMS/releases) includes the installer, run:
+
+```sh
+(
+  feoms_installer=$(mktemp) || exit
+  trap 'rm -f "$feoms_installer"' EXIT
+  curl -fsSLo "$feoms_installer" https://github.com/ErikGajiumarovi/FEOMS/releases/latest/download/install-feoms.sh &&
+    /bin/bash "$feoms_installer"
+)
+```
+
+The installer verifies the release archive and installs `FEOMS.app` in `~/Applications`. Quit FEOMS and run the same command to update that copy. Your library, listening history, and settings stay in application storage. The macOS bundle uses ad hoc signing and has no Apple notarization.
+
 ## Desktop setup
 
 1. Install Rust, Node.js, npm, and the [Tauri 2 prerequisites](https://v2.tauri.app/start/prerequisites/) for your platform.
 2. Install **libmpv** and **ffprobe**. On macOS, run `brew install mpv ffmpeg`. On Debian or Ubuntu, install `libmpv2` and `ffmpeg`. On Windows 10 (1803 or later) or Windows 11, add `ffprobe.exe` and `libmpv-2.dll` (or `mpv-2.dll`) and its dependencies to `PATH`. Match the library's architecture to FEOMS. Run `ffprobe -protocols` to confirm the build supports the `fd` or `handle` input protocol.
 3. From the repository root, run `npm ci` and `npm run dev`. Use `npm run build` to build the desktop application or `npm run build -- --bundles app` for just the macOS app bundle. Playback and indexing still require the audio dependencies at runtime.
 
-On desktop, you can also select a local folder and refresh its index from the source settings.
+Keep the development session running while editing. Tauri reloads the window when files in `ui/` change and rebuilds and restarts the app when Rust files change.
 
 ## Google Drive library
 
-Connect your account in FEOMS. The app creates or reuses a dedicated **FEOMS** folder at the root of Google Drive and starts downloading its contents. You can also select another Drive folder for reading. To upload originals, use **Add tracks** on desktop or the `drive_upload` command. On a phone, add tracks to the FEOMS folder using Google Drive. The player checks for changes at startup, after connecting, when connectivity returns, and once per minute while it is running. If you select a desktop local folder, it stays active while FEOMS updates its dedicated Drive cache in the background.
+Connect your account in FEOMS. The app creates or reuses a dedicated **FEOMS** folder at the root of Google Drive and starts downloading its contents. You can also select another Drive folder for reading. To upload originals, use **Add tracks** on desktop or the `drive_upload` command. On a phone, add tracks to the FEOMS folder using Google Drive. The player checks for changes at startup, after connecting, when connectivity returns, and once per minute while it is running.
 
 FEOMS uses the Drive Changes API to detect updates and downloads new or changed tracks. It verifies the size and available checksums or revisions, reuses unchanged files, and keeps the previous offline snapshot available until the new index is published. Track IDs are stable across renames and distinguish files with the same name. Downloaded music remains playable offline after disconnecting Google Drive. On phones, sync runs while FEOMS is active and checks for changes when the app returns to the foreground. [Google Drive API v3](https://developers.google.com/workspace/drive/api/guides/manage-downloads)
 
 ### Google Cloud setup
 
-Enable the **Google Drive API** in your Google Cloud project. Configure the OAuth consent screen, add test accounts if your project is in Testing mode, and register a client for each platform you use. FEOMS uses the restricted `https://www.googleapis.com/auth/drive` scope to read and write the dedicated folder. Google's verification requirements apply to public distribution. [Google Drive scopes](https://developers.google.com/workspace/drive/api/guides/api-specific-auth)
+Enable the **Google Drive API** in your Google Cloud project. Configure the OAuth consent screen, add test accounts if your project is in Testing mode, and register one client per platform in the same project. FEOMS requests the restricted `https://www.googleapis.com/auth/drive` scope for the music library and `https://www.googleapis.com/auth/drive.appdata` for personal data sync. Google's verification requirements apply to public distribution. [Google Drive scopes](https://developers.google.com/workspace/drive/api/guides/api-specific-auth)
 
 | Platform | Configure the client |
 | --- | --- |
@@ -37,21 +52,33 @@ Install the mobile SDKs from the [Tauri setup guide](https://v2.tauri.app/start/
 
 During a sync, Library and Settings show the download queue with a progress bar for each file. Progress measures bytes written to the device. A check mark means the file passed verification. Cached tracks remain playable while the new collection downloads.
 
+### Personal data sync
+
+In **Settings → Personal data sync**, grant access and preview the connected Google account. Choose whether to import eligible data from this device. The device profile keeps the original records. The shared profile uses its own offline SQLite database and synchronizes history, favorites, playlists, playback preferences and per-device resume positions. Records belonging to other accounts stay in the device profile. On another device, select the same account to join the shared profile.
+
+FEOMS exchanges immutable, compressed operation packages through the account's private `appDataFolder`. The status shows pending changes and the last successful check. A completed check can still leave downloads pending if a package arrives before an earlier operation. Use **Save a copy in Drive** to publish a verified SQLite snapshot. Recovery can resend retained journal operations from the selected local replica after cloud loss.
+
+Deleting a session removes it from the shared history. Earlier cloud packages and snapshots retain their contents. Current versions ignore any retired bookmark records in those copies, and include only their operation digests in new backups. Devices using personal sync should update together. Keep the Google account and the application's Drive data accessible to restore from another installation.
+
 ## Audio formats and quality
 
 FEOMS detects formats from file contents and selects the first audio stream. Supported desktop formats depend on the FFmpeg and libmpv builds. Mobile uses Symphonia decoders and Rodio/CPAL for output. FEOMS plays originals without creating a lossy intermediate copy. The actual output sample rate depends on the device and OS.
 
-The library shows the source codec, sample rate, bitrate, duration, channel count, and bit depth where available. The `≈` mark indicates an estimated bitrate, including the average shown for MP3. When a desktop stream with embedded artwork has no reported bitrate, FEOMS estimates it from the audio packets and stream duration.
+Track lists show the source codec and duration. Use the **Columns** menu in the library to choose which other properties to show across the app, including sample rate, bit depth, bitrate, channel count, release year, genre, file size, and ReplayGain. The `≈` mark indicates an estimated bitrate, including the average shown for MP3. When a desktop stream with embedded artwork has no reported bitrate, FEOMS estimates it from the audio packets and stream duration.
 
 ## Playback and device history
 
 Search the cached library by title, artist, or album, or browse by album, artist, or genre. Filter for lossless, high-resolution, or favorite tracks. Starting playback from a collection sets the order for the player. Add tracks to play next or at the end of the manual queue. Open the queue to reorder or remove them.
 
-Pause, skip, seek, adjust volume, mute, or change speed from 0.5× to 2×. Shuffle changes the playback order within the active collection. Repeat can loop the collection or the current track. Mark the start and end of a passage with A–B repeat, or set a sleep timer for a duration or the end of the current track. FEOMS remembers the last track and source position for resuming. In Settings, use the ten-band equalizer with presets or custom gains and choose track or album ReplayGain for tracks with normalization tags.
+Use the search icon in the player dock to jump to the current track in the open list. If that list has no matching row, FEOMS opens the track's page in the library.
+
+Pause, skip, or seek. Android and iOS use the device's media volume controls. The desktop player provides its own volume and mute controls. Shuffle changes the playback order within the active collection. Repeat can loop the collection or the current track. FEOMS remembers the last track and source position for resuming.
+
+FEOMS follows the system color scheme. In Settings, choose a ten-band equalizer preset or adjust a band by dragging its point on the frequency response plot. With a point focused, the arrow keys adjust its gain by half a decibel. The plot shows the combined equalizer response at a reference sample rate of 48 kHz. ReplayGain can use track or album normalization tags.
 
 Mark favorites to collect them in one place. Create named playlists, reorder their entries, and start playback from any available entry. Smart playlists include favorites, most played, recently played, unplayed, and high-resolution lossless tracks. On desktop, import UTF-8 M3U or M3U8 files and export playlists as M3U8. Import matches entries to the active cached library and reports unmatched entries.
 
-The player shows embedded cover artwork and available lyrics, including synced lyrics when timing is present. For a desktop local folder, FEOMS also checks for a matching `.lrc` or `.txt` lyrics file. Save a bookmark at a track position to return to it later.
+The player dock shows embedded cover artwork. The timeline has its own row above the playback controls. Use the lyrics button to open the text, which follows playback when synced lyrics are available.
 
 ### Keyboard shortcuts
 
@@ -72,9 +99,9 @@ The player shows embedded cover artwork and available lyrics, including synced l
 
 History shows when each session started, which track played, how long it played, and the total listening time on this device. Pausing and resuming keep the same session. Starting the track again creates a new one. Seeking changes the playhead without adding the skipped interval. FEOMS periodically saves progress during playback and flushes it on transport changes and normal shutdown. A sudden process termination can lose progress since the last checkpoint.
 
-History also shows listening totals, daily activity, and the top tracks, artists, and albums for a selected period. Search sessions by track, artist, or album, delete individual sessions, or clear the history. On desktop, export all matching sessions as JSON or CSV.
+History also shows listening totals, daily activity, and the top tracks, artists, and albums for a selected period. Search sessions by track, artist, or album, and delete individual sessions.
 
-Each installation stores its library and history in `listening.sqlite3` in the application data directory. Track metadata includes the title, artist, album, and source audio properties when available. History retains the metadata from playback, including for tracks later removed from the library. The first launch imports the previous `library.json` index in a single transaction, so existing offline music remains accessible. FEOMS keeps listening history on the device and syncs music through Google Drive.
+Each installation stores its library and history in `listening.sqlite3` in the application data directory. Track metadata includes the title, artist, album, and source audio properties when available. History retains the metadata from playback, including for tracks later removed from the library. The first launch imports a legacy Drive index if one exists. The upgrade drops saved bookmarks and clears the index, history, favorites, playlist entries, and resume point for tracks from the retired local folder source. Original audio files stay on disk. FEOMS keeps listening history on the device and syncs music through Google Drive.
 
 ## Agent control
 
@@ -110,24 +137,23 @@ HTTP supports MCP `2025-11-25`, `2025-06-18`, and `2025-03-26`. Send requests to
 | --- | --- |
 | Player | `get_playback_state`, `play_track`, `pause_playback`, `resume_playback`, `stop_playback`, `previous_track`, `next_track`, `seek_playback` |
 | Playback context | `play_context`, `resume_last_playback`, `set_repeat_mode`, `set_shuffle` |
-| Audio and timers | `get_audio_settings`, `set_volume`, `set_muted`, `set_playback_speed`, `set_replay_gain`, `set_equalizer`, `set_ab_loop`, `clear_ab_loop`, `set_sleep_timer`, `cancel_sleep_timer` |
+| Audio | `get_audio_settings`, `set_volume`, `set_muted`, `set_replay_gain`, `set_equalizer` |
 | Queue | `get_queue`, `enqueue_tracks`, `remove_from_queue`, `move_queue_item`, `clear_queue`, `play_queue_item`, `play_context_index` |
 | Favorites | `get_favorites`, `set_favorite`, `toggle_favorite` |
 | Playlists | `list_playlists`, `get_playlist`, `create_playlist`, `update_playlist`, `delete_playlist`, `add_to_playlist`, `remove_from_playlist`, `reorder_playlist`, `play_playlist`, `export_playlist_m3u`, `import_playlist_m3u`, `get_smart_playlist` |
-| Library and catalog | `get_library`, `play_library_query`, `get_library_revision`, `list_albums`, `list_artists`, `list_genres`, `set_local_folder` (desktop), `refresh_library`, `get_storage_info`, `is_mobile` |
-| Artwork, lyrics, and bookmarks | `get_track_artwork`, `get_track_lyrics`, `list_bookmarks`, `add_bookmark`, `delete_bookmark` |
-| Listening history and stats | `get_listening_history`, `get_listening_stats`, `delete_history_entry`, `clear_listening_history` |
+| Library and catalog | `get_library`, `play_library_query`, `get_library_revision`, `list_albums`, `list_artists`, `list_genres`, `get_storage_info`, `is_mobile` |
+| Artwork and lyrics | `get_track_artwork`, `get_track_lyrics` |
+| Listening history and stats | `get_listening_history`, `get_listening_stats`, `delete_history_entry` |
+| Personal data sync | `get_personal_sync_status`, `preview_personal_sync`, `enable_personal_sync`, `use_local_personal_profile`, `sync_personal_data`, `backup_personal_data`, `recover_personal_data`, `list_personal_resume_devices`, `resume_from_personal_device` |
 | Google Drive | `get_drive_status`, `get_drive_downloads`, `check_drive_changes`, `connect_google_drive`, `disconnect_google_drive`, `list_drive_folders`, `ensure_feoms_drive_folder`, `sync_drive`, `upload_tracks_to_drive` (desktop) |
 
-`get_library` searches with `query` and supports `artist`, `album`, `genre`, `codec`, `lossless_only`, `hi_res_only`, and `favorites_only` filters. Use `sort_by` with `title`, `artist`, `album`, `duration`, `quality`, `recently_played`, or `most_played` and `sort_dir` with `asc` or `desc`. Pass `next_offset` as `offset` to continue. Set `limit` from 1 to 200, with 50 as the default. Pass a track's `id` to `play_track`. When you have a `source_key` from a queue item or history entry, pass it as `expected_source_key` so playback verifies the track's library source.
+`get_library` searches with `query` and supports `artist`, `album`, `genre`, `codec`, `lossless_only`, `hi_res_only`, and `favorites_only` filters. Use `sort_by` with `title`, `artist`, `album`, `duration`, `quality`, `recently_played`, or `most_played` and `sort_dir` with `asc` or `desc`. Pass `next_offset` as `offset` to continue. Set `limit` from 1 to 200, with 50 as the default. Use `around_track_id` to get the page containing a matching track. If the track falls outside the filters, `offset` still selects the page. Pass a track's `id` to `play_track`. When you have a `source_key` from a queue item or history entry, pass it as `expected_source_key` so playback verifies the track's library source.
 
 `play_library_query` takes the same filters and sorting and plays the complete result set. Use `start_track_id` to begin at a match and `name` to label the playback context.
 
 `enqueue_tracks` appends by default. Pass `position: "next"` to insert at the front. Queue and playlist moves use zero-based indices. `get_track_artwork` returns metadata by default. Pass `include_data: true` for the base64 image. The M3U tools exchange playlist text. Uploads take absolute paths on the FEOMS device and report per-file results plus any sync error.
 
 `play_queue_item` takes an `item_id` from `get_queue.up_next` and consumes that item while keeping the current playback context. `play_context_index` takes a zero-based `index` into `get_queue.context_tracks` and keeps the manual queue. For either tool, pass the snapshot's `revision` as `expected_revision` to reject a stale selection.
-
-`set_sleep_timer` accepts one of two mutually exclusive options. Set `minutes` from 1 to 1440 to pause after a delay, or set `after_current_track` to `true` to stop at the end of the current track.
 
 | MCP resource | JSON snapshot |
 | --- | --- |
@@ -178,7 +204,6 @@ with urlopen(request) as response:
 | `drive_upload` | Upload original audio from the absolute paths in `paths` and update the cache. |
 | `drive_folders` | List subfolders for a `parent` ID. Use `root` for My Drive. |
 | `drive_sync` | Sync the `folder` ID. Use `null` for the active Drive collection or the dedicated folder. |
-| `set_folder` | Select and index the absolute local `path` on desktop. |
 | `library` / `library_query` / `refresh` | Read the complete index, query a sorted page with the same fields as MCP `get_library`, or rescan the active source. |
 | `revision` | Read the index revision in the running process. |
 | `list_albums` / `list_artists` / `list_genres` | Browse the active catalog. |
@@ -191,12 +216,10 @@ with urlopen(request) as response:
 | `previous` / `next` | Navigate the active context and manual queue. |
 | `seek` | Set `position_secs` on the current track. |
 | `state` | Read playback phase, track ID, source position, transport controls, and any error. |
-| `get_audio_settings` | Read current volume, mute, speed, repeat, shuffle, ReplayGain, and equalizer settings. |
+| `get_audio_settings` | Read current volume, mute, repeat, shuffle, ReplayGain, and equalizer settings. |
 | `set_volume` / `set_muted` | Set `volume` (0–1) or `muted` (boolean). |
-| `set_playback_speed` / `set_repeat_mode` / `set_shuffle` | Set `speed` (0.5–2.0), repeat `mode` (`off`, `all`, `one`), or shuffle `enabled` (boolean). |
+| `set_repeat_mode` / `set_shuffle` | Set repeat `mode` (`off`, `all`, `one`) or shuffle `enabled` (boolean). |
 | `set_replay_gain` / `set_equalizer` | Set ReplayGain `mode` (`off`, `track`, `album`), or equalizer `enabled`, `preset`, and optional ten `bands` in dB (−12 to 12). |
-| `set_ab_loop` / `clear_ab_loop` | Set `start_secs` and optionally `end_secs`, reuse an existing start when setting the end, or clear the loop. |
-| `set_sleep_timer` / `cancel_sleep_timer` | Choose either `minutes` (1–1440) to pause with the track, position, and A–B loop ready for Resume, or `after_current_track: true` to stop at natural EOF before the next track. The options are mutually exclusive. Cancel to discard the timer. |
 | `get_queue` / `queue_clear` | Read the queue and context or clear the manual queue. |
 | `queue_add` / `queue_remove` / `queue_move` | Add `track_ids` at `position` (`next` or `end`), remove by `item_id` or `index`, or move an `item_id` or `from` index using `to` or `delta`. Pass `expected_revision` to reject moves based on a stale queue. |
 | `queue_play_item` / `queue_play_context_index` | Play and consume a manual queue item by `item_id`, or jump to the occurrence at a zero-based `index` in `context_tracks`. Both accept `expected_revision`. |
@@ -208,10 +231,9 @@ with urlopen(request) as response:
 | `import_playlist_m3u` | Create a playlist from `name` and UTF-8 M3U text in `content`. |
 | `get_smart_playlist` | Read `kind` (`favorites`, `most_played`, `recently_played`, `unplayed`, or `hi_res_lossless`). |
 | `get_track_artwork` / `get_track_lyrics` | Read artwork or lyrics by track `id`. Set `include_data: false` for artwork metadata without base64 in the JSON API. |
-| `list_bookmarks` / `add_bookmark` / `delete_bookmark` | List bookmarks with optional `track_id`, save one with `track_id`, `position_secs` and `label`, or delete by `id`. |
 | `listening_history` | Return `total_ms`, `total_sessions`, and the newest sessions on this device. Filter using `query`. Use `offset` and `limit` (default 50, maximum 200) to page through the history. |
 | `listening_stats` | Return listening totals, top lists and daily activity. Set optional `days` and top-list `limit`. |
-| `delete_history_entry` / `clear_listening_history` | Delete a `session_id` or clear the device history. |
+| `delete_history_entry` | Delete one listening session by `session_id`. |
 
 ## Architecture
 
