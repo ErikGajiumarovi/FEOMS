@@ -46,7 +46,13 @@ struct Credential {
 
 impl Credential {
     fn has_required_scope(&self) -> bool {
-        self.scope.as_deref() == Some(google::SCOPE)
+        self.has_scope(google::SCOPE)
+    }
+
+    fn has_scope(&self, scope: &str) -> bool {
+        self.scope
+            .as_deref()
+            .is_some_and(|granted| granted.split_ascii_whitespace().any(|value| value == scope))
     }
 }
 
@@ -112,6 +118,7 @@ impl DesktopAuth {
         let response = google
             .exchange(&client, &redirect_uri, &code, &grant.verifier)
             .map_err(TokenError::message)?;
+        let scope = response.scope.clone();
         let (access, refresh_token) = response.into_tokens(true).map_err(TokenError::message)?;
         let refresh_token = refresh_token.ok_or(
             "Google не выдал доступ для работы без повторного входа. Подключите Google Диск снова.",
@@ -119,7 +126,7 @@ impl DesktopAuth {
         let credential = Credential {
             client,
             refresh_token,
-            scope: Some(google::SCOPE.into()),
+            scope,
         };
         if let Err(error) = write_credential(&path, &credential) {
             // Preserve the existing grant if saving its replacement fails.
@@ -146,7 +153,10 @@ impl DriveAuth for DesktopAuth {
             let mut state = self.lock()?;
             let credential = read_credential(&self.credential_path())?;
             let legacy_client = match credential {
-                Some(credential) if credential.has_required_scope() => {
+                Some(credential)
+                    if credential.has_required_scope()
+                        && credential.has_scope(google::PERSONAL_SCOPE) =>
+                {
                     return Ok(self.status_for(Some(&credential)));
                 }
                 Some(credential) => Some(credential.client),
@@ -225,6 +235,7 @@ impl DriveAuth for DesktopAuth {
             }
             Err(error) => return Err(error.message().into()),
         };
+        let updated_scope = response.scope.clone();
         let (access, refresh_token) = match response.into_tokens(false) {
             Ok(tokens) => tokens,
             Err(TokenError::MissingScope) => {
@@ -234,11 +245,18 @@ impl DriveAuth for DesktopAuth {
             }
             Err(error) => return Err(error.message().into()),
         };
-        if let Some(refresh_token) = refresh_token {
-            if refresh_token != credential.refresh_token {
-                credential.refresh_token = refresh_token;
-                write_credential(&path, &credential)?;
-            }
+        let mut changed = false;
+        if let Some(token) = refresh_token.filter(|token| token != &credential.refresh_token) {
+            credential.refresh_token = token;
+            changed = true;
+        }
+        if let Some(scope) = updated_scope.filter(|scope| Some(scope) != credential.scope.as_ref())
+        {
+            credential.scope = Some(scope);
+            changed = true;
+        }
+        if changed {
+            write_credential(&path, &credential)?;
         }
         let value = access.value.clone();
         state.access = Some(access);
@@ -249,6 +267,15 @@ impl DriveAuth for DesktopAuth {
         if let Ok(mut state) = self.state.lock() {
             state.access = None;
         }
+    }
+
+    fn personal_scope(&self) -> Result<bool, String> {
+        let _state = self.lock()?;
+        Ok(
+            read_credential(&self.credential_path())?.is_some_and(|credential| {
+                credential.has_required_scope() && credential.has_scope(google::PERSONAL_SCOPE)
+            }),
+        )
     }
 }
 

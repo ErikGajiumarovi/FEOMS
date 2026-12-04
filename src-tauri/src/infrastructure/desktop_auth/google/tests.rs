@@ -36,7 +36,7 @@ fn accepts_installed_config_and_uses_google_endpoints() {
     assert_eq!(pairs["client_id"], config.client_id);
     assert_eq!(pairs["redirect_uri"], REDIRECT);
     assert_eq!(pairs["response_type"], "code");
-    assert_eq!(pairs["scope"], SCOPE);
+    assert_eq!(pairs["scope"], format!("{SCOPE} {PERSONAL_SCOPE}"));
     assert_eq!(pairs["access_type"], "offline");
     assert_eq!(pairs["prompt"], "consent");
     assert_eq!(pairs["state"], grant.state);

@@ -4,6 +4,14 @@ use std::{
     sync::{atomic::AtomicBool, Arc},
 };
 
+pub(crate) fn valid_file_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 512
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AuthStatus {
     pub configured: bool,
@@ -71,6 +79,9 @@ pub trait DriveAuth: Send + Sync {
     fn disconnect(&self) -> Result<AuthStatus, String>;
     fn token(&self) -> Result<String, String>;
     fn invalidate(&self);
+    fn personal_scope(&self) -> Result<bool, String> {
+        Ok(false)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -133,6 +144,12 @@ pub trait DriveRemote: Send + Sync {
     /// Returns `(account_key, local_sha256)` for a track inside a published Drive snapshot.
     fn track_identity(&self, _root: &Path, _track_id: &str) -> Option<(String, String)> {
         None
+    }
+    fn authenticated_account_key(&self) -> Result<String, String> {
+        Err("Не удалось подтвердить аккаунт Google Drive.".into())
+    }
+    fn personal_sync(&self) -> Result<Box<dyn super::user_sync::Remote + '_>, String> {
+        Err("Хранилище личных данных Google Drive недоступно.".into())
     }
 }
 

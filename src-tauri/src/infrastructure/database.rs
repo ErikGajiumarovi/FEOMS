@@ -1,4 +1,5 @@
 mod listening;
+mod replica;
 mod user_data;
 
 use super::collection;
@@ -8,12 +9,13 @@ use crate::{
 };
 use rusqlite::{params, Connection, Params, Row, TransactionBehavior};
 use std::{
+    fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
 };
 
 const DATABASE_FILE: &str = "listening.sqlite3";
-const SCHEMA_VERSION: u32 = 3;
+const SCHEMA_VERSION: u32 = 5;
 const SCHEMA_V3: &str =
     "CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);";
 const INITIAL_SCHEMA: &str = "
@@ -45,10 +47,20 @@ pub struct DeviceDatabase(Arc<Database>);
 struct Database {
     profile: PathBuf,
     connection: Mutex<Connection>,
+    selected: Mutex<Option<DeviceDatabase>>,
+    replica: Option<replica::Identity>,
 }
 
 impl DeviceDatabase {
     pub fn open(profile: &Path) -> Result<Self, String> {
+        let db = Self::open_database(profile, None)?;
+        db.migrate_personal_copies()?;
+        collection::remove_local_legacy_index(db.profile_dir())?;
+        db.restore_replica_selection()?;
+        Ok(db)
+    }
+
+    fn open_database(profile: &Path, replica: Option<replica::Identity>) -> Result<Self, String> {
         let profile = profile.canonicalize().map_err(database_error)?;
         let path = profile.join(DATABASE_FILE);
         #[cfg(unix)]
@@ -70,13 +82,21 @@ impl DeviceDatabase {
             .pragma_update(None, "foreign_keys", true)
             .map_err(database_error)?;
         Self::migrate(&mut connection, &profile)?;
+        if replica.is_some() {
+            replica::initialize(&mut connection)?;
+        }
         Ok(Self(Arc::new(Database {
             profile,
             connection: Mutex::new(connection),
+            selected: Mutex::new(None),
+            replica,
         })))
     }
 
     fn migrate(connection: &mut Connection, profile: &Path) -> Result<(), String> {
+        connection
+            .pragma_update(None, "secure_delete", true)
+            .map_err(database_error)?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(database_error)?;
@@ -90,14 +110,14 @@ impl DeviceDatabase {
                     .execute_batch(INITIAL_SCHEMA)
                     .map_err(database_error)?;
                 let library = collection::read_legacy_index(profile)?;
-                let folder = if library.drive.is_some() {
-                    Some(collection::relative_drive_root(library.folder.as_deref())?)
+                if library.drive.is_some() {
+                    let folder = collection::relative_drive_root(library.folder.as_deref())?;
+                    write_library(&transaction, &library, Some(&folder))?;
                 } else {
-                    library.folder.clone()
-                };
-                write_library(&transaction, &library, folder.as_deref())?;
+                    write_library(&transaction, &Library::default(), None)?;
+                }
             }
-            1 | 2 => {}
+            1..=4 => {}
             _ => return Err(format!("Неизвестная версия базы данных FEOMS: {version}.")),
         }
         if version < 2 {
@@ -108,11 +128,81 @@ impl DeviceDatabase {
         transaction
             .execute_batch(SCHEMA_V3)
             .map_err(database_error)?;
+        if version < 4 {
+            transaction
+                .execute_batch(
+                    "DROP TABLE IF EXISTS bookmarks;
+                DELETE FROM active_tracks WHERE EXISTS
+                    (SELECT 1 FROM active_library WHERE drive_metadata IS NULL);
+                UPDATE active_library SET folder=NULL, skipped=0 WHERE drive_metadata IS NULL;
+                DELETE FROM listening_sessions WHERE source_key NOT GLOB 'drive:*';
+                DELETE FROM favorites WHERE source_key NOT GLOB 'drive:*';
+                DELETE FROM playlist_items WHERE source_key NOT GLOB 'drive:*';
+                WITH ordered AS (
+                    SELECT item_id, row_number() OVER
+                        (PARTITION BY playlist_id ORDER BY position, item_id) - 1 AS next_position
+                    FROM playlist_items
+                )
+                UPDATE playlist_items SET position=ordered.next_position
+                    FROM ordered WHERE ordered.item_id=playlist_items.item_id;
+                DELETE FROM user_preferences WHERE key='resume'
+                    AND coalesce(json_extract(value, '$.source_key'), '') NOT GLOB 'drive:*';
+                -- Older artwork keys are hashes without a source prefix. The cache is rebuildable.
+                DELETE FROM artwork_cache;",
+                )
+                .map_err(database_error)?;
+            replica::retire_bookmarks(&transaction)?;
+        }
+        transaction
+            .execute(
+                "UPDATE user_preferences SET value=json_remove(value,'$.speed')
+                 WHERE key='audio' AND json_valid(value) AND json_type(value,'$.speed') IS NOT NULL",
+                [],
+            )
+            .map_err(database_error)?;
+        replica::remove_playback_speed(&transaction)?;
         transaction
             .pragma_update(None, "user_version", SCHEMA_VERSION)
             .map_err(database_error)?;
-        // The old index remains available for recovery. The schema version marks a committed import.
         transaction.commit().map_err(database_error)
+    }
+
+    fn migrate_personal_copies(&self) -> Result<(), String> {
+        let root = self.profile_dir().join("personal-sync");
+        let entries = match fs::read_dir(root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(database_error(error)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(database_error)?;
+            let kind = entry.file_type().map_err(database_error)?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let path = if kind.is_dir() && crate::application::user_sync::is_hash(&name) {
+                entry.path().join(DATABASE_FILE)
+            } else if kind.is_file()
+                && name.starts_with("local-before-import-")
+                && name.ends_with(".sqlite3")
+            {
+                entry.path()
+            } else {
+                continue;
+            };
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.is_file() => {}
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(database_error(error)),
+            }
+            let mut db =
+                Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+                    .map_err(database_error)?;
+            db.pragma_update(None, "foreign_keys", true)
+                .map_err(database_error)?;
+            Self::migrate(&mut db, path.parent().unwrap_or(self.profile_dir()))?;
+        }
+        Ok(())
     }
 
     pub fn database_path(&self) -> PathBuf {
@@ -233,8 +323,12 @@ impl Collection for DeviceDatabase {
                 .strip_prefix(&self.0.profile)
                 .map_err(|_| "Музыка Drive должна находиться в хранилище FEOMS.")?;
             Some(collection::relative_drive_root(Some(relative))?)
-        } else {
+        } else if cfg!(test) {
             library.folder.clone()
+        } else if library.folder.is_none() && library.tracks.is_empty() {
+            None
+        } else {
+            return Err("Медиатека должна использовать коллекцию Google Drive.".into());
         };
 
         let mut connection = self.lock()?;
@@ -285,40 +379,23 @@ mod tests {
     }
 
     #[test]
-    fn legacy_index_is_imported_once_in_its_original_order() {
+    fn retired_legacy_folder_index_is_removed_without_touching_music() {
         let profile = tempfile::tempdir().unwrap();
-        let legacy_path = profile.path().join("library.json");
-        let mut library = Library {
-            folder: Some(profile.path().join("music")),
-            tracks: vec![track("Z"), track("A")],
-            skipped: 3,
+        let folder = profile.path().join("music");
+        fs::create_dir(&folder).unwrap();
+        let original = folder.join("track.flac");
+        fs::write(&original, b"original").unwrap();
+        let library = Library {
+            folder: Some(folder),
+            tracks: vec![track("Local")],
             ..Library::default()
         };
-        let mut old_format = serde_json::to_value(&library).unwrap();
-        old_format["tracks"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("album");
-        library.tracks[0].album = None;
-        let legacy = serde_json::to_vec(&old_format).unwrap();
-        fs::write(&legacy_path, &legacy).unwrap();
-
+        let legacy_path = profile.path().join("library.json");
+        fs::write(&legacy_path, serde_json::to_vec(&library).unwrap()).unwrap();
         let store = DeviceDatabase::open(profile.path()).unwrap();
-        let imported = store.load().unwrap();
-        assert_eq!(imported.folder, library.folder);
-        assert_eq!(imported.tracks, library.tracks);
-        assert_eq!(imported.skipped, 3);
-        assert_eq!(fs::read(&legacy_path).unwrap(), legacy);
-
-        store.save(&Library::default()).unwrap();
-        drop(store);
-        assert!(DeviceDatabase::open(profile.path())
-            .unwrap()
-            .load()
-            .unwrap()
-            .tracks
-            .is_empty());
-        assert_eq!(fs::read(&legacy_path).unwrap(), legacy);
+        assert!(store.load().unwrap().tracks.is_empty());
+        assert!(!legacy_path.exists());
+        assert_eq!(fs::read(original).unwrap(), b"original");
     }
 
     #[test]
