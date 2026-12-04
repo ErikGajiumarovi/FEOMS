@@ -206,6 +206,10 @@ impl<'a> DriveApi<'a> {
         &self.account_id
     }
 
+    pub(super) fn account_key(&self) -> String {
+        crate::application::user_sync::digest(self.account().as_bytes())
+    }
+
     fn account_response(&self) -> Result<Response, String> {
         self.send(self.get("about", &[("fields", "user(permissionId)")]))
     }
@@ -893,12 +897,7 @@ fn expired_token() -> String {
 }
 
 pub(super) fn validate_id(id: &str) -> Result<(), String> {
-    if id.is_empty()
-        || id.len() > 512
-        || !id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    {
+    if !crate::application::drive::valid_file_id(id) {
         return Err("Некорректный идентификатор Google Drive.".into());
     }
     Ok(())
@@ -947,3 +946,5 @@ fn quota_error(response: Response) -> bool {
             })
         })
 }
+mod personal;
+pub(super) use personal::PersonalDrive;

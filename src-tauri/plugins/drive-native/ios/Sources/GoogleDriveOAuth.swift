@@ -7,10 +7,12 @@ struct DriveStatus: Encodable {
     let configured: Bool
     let connected: Bool
     let needsReconnect: Bool
+    var personalScope = false
 
     enum CodingKeys: String, CodingKey {
         case configured, connected
         case needsReconnect = "needs_reconnect"
+        case personalScope = "personal_scope"
     }
 }
 
@@ -21,6 +23,7 @@ struct DriveToken: Encodable {
 @MainActor
 final class GoogleDriveOAuth {
     private static let scope = "https://www.googleapis.com/auth/drive"
+    private static let personalScope = "https://www.googleapis.com/auth/drive.appdata"
     private static let callbackPath = "/oauth2callback"
     private static let tokenEndpoint = URL(string: "https://oauth2.googleapis.com/token")!
     private static let revokeEndpoint = URL(string: "https://oauth2.googleapis.com/revoke")!
@@ -41,8 +44,9 @@ final class GoogleDriveOAuth {
             return DriveStatus(configured: false, connected: false, needsReconnect: false)
         }
         let credential = try client.keychain.read()
-        let connected = credential?.scope == Self.scope
-        return DriveStatus(configured: true, connected: connected, needsReconnect: credential != nil && !connected)
+        let connected = Self.hasScope(Self.scope, in: credential?.scope)
+        return DriveStatus(configured: true, connected: connected, needsReconnect: credential != nil && !connected,
+                           personalScope: connected && Self.hasScope(Self.personalScope, in: credential?.scope))
     }
 
     func connect(presentationWindow: () -> ASPresentationAnchor?) async throws -> DriveStatus {
@@ -50,7 +54,7 @@ final class GoogleDriveOAuth {
         try beginConnectionChange()
         defer { changingConnection = false }
         let current = try status()
-        if current.connected {
+        if current.connected && current.personalScope {
             return current
         }
         guard let window = presentationWindow() else {
@@ -66,7 +70,7 @@ final class GoogleDriveOAuth {
             URLQueryItem(name: "client_id", value: client.id),
             URLQueryItem(name: "redirect_uri", value: redirect),
             URLQueryItem(name: "response_type", value: "code"),
-            URLQueryItem(name: "scope", value: Self.scope),
+            URLQueryItem(name: "scope", value: "\(Self.scope) \(Self.personalScope)"),
             URLQueryItem(name: "access_type", value: "offline"),
             URLQueryItem(name: "prompt", value: "consent"),
             URLQueryItem(name: "state", value: state),
@@ -87,9 +91,9 @@ final class GoogleDriveOAuth {
         guard let refreshToken = response.refreshToken, !refreshToken.isEmpty else {
             throw DriveOAuthError("Google Drive не выдал токен для повторного доступа.")
         }
-        try client.keychain.write(StoredCredential(refreshToken: refreshToken, scope: Self.scope))
+        try client.keychain.write(StoredCredential(refreshToken: refreshToken, scope: response.scope))
         cachedToken = response.access
-        return DriveStatus(configured: true, connected: true, needsReconnect: false)
+        return try status()
     }
 
     func disconnect() async throws -> DriveStatus {
@@ -115,7 +119,7 @@ final class GoogleDriveOAuth {
         guard let credential = try client.keychain.read() else {
             throw DriveOAuthError("Подключите Google Drive.")
         }
-        guard credential.scope == Self.scope else {
+        guard Self.hasScope(Self.scope, in: credential.scope) else {
             cachedToken = nil
             throw TokenExchangeError.missingScope
         }
@@ -134,8 +138,10 @@ final class GoogleDriveOAuth {
                     "grant_type": "refresh_token",
                     "refresh_token": credential.refreshToken,
                 ], requireScope: false)
-                if let replacement = response.refreshToken, !replacement.isEmpty {
-                    try client.keychain.write(StoredCredential(refreshToken: replacement, scope: Self.scope))
+                let replacement = response.refreshToken.flatMap { $0.isEmpty ? nil : $0 } ?? credential.refreshToken
+                let scopes = response.scope ?? credential.scope
+                if replacement != credential.refreshToken || scopes != credential.scope {
+                    try client.keychain.write(StoredCredential(refreshToken: replacement, scope: scopes))
                 }
                 let access = response.access
                 cachedToken = access
@@ -154,6 +160,10 @@ final class GoogleDriveOAuth {
         refresh = task
         let access = try await task.value
         return DriveToken(token: access.value)
+    }
+
+    private static func hasScope(_ scope: String, in scopes: String?) -> Bool {
+        scopes?.split(whereSeparator: \.isWhitespace).contains(Substring(scope)) ?? false
     }
 
     func invalidate() async {

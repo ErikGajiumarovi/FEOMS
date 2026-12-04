@@ -3,9 +3,8 @@ use super::listening::ListeningStore;
 use super::store::validate_position;
 use super::{lock, now_unix, Command, Reply, Service, Session};
 use crate::domain::{
-    AbLoop, AudioSettings, EqualizerSettings, Library, Phase, Playback, PlaybackContextInfo,
-    PlaybackContextKind, QueueItem, QueueState, RepeatMode, ReplayGainMode, ResumeState,
-    SleepTimerState, Track,
+    AudioSettings, EqualizerSettings, Library, Phase, Playback, PlaybackContextInfo,
+    PlaybackContextKind, QueueItem, QueueState, RepeatMode, ReplayGainMode, ResumeState, Track,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -73,8 +72,6 @@ pub(super) struct Transport {
     timeline_revision: u64,
     pub(super) up_next: Vec<QueuedTrack>,
     context: PlaybackContext,
-    ab_loop: Option<TrackLoop>,
-    sleep_timer: Option<SleepTimer>,
     resume: Option<ResumeState>,
     resume_dirty: bool,
     is_favorite: bool,
@@ -94,8 +91,6 @@ impl Transport {
             timeline_revision: 0,
             up_next: Vec::new(),
             context,
-            ab_loop: None,
-            sleep_timer: None,
             resume,
             resume_dirty: false,
             is_favorite: false,
@@ -125,25 +120,6 @@ impl Transport {
             listen.started_at = now_unix();
             listen.listened_secs = 0.0;
             listen.checkpointed_ms = 0;
-        }
-    }
-
-    fn clear_ab_loop(&mut self) {
-        if self.ab_loop.take().is_some() {
-            self.state_revision += 1;
-        }
-    }
-
-    fn sleep_timer_due(&self, now: Instant) -> bool {
-        self.sleep_timer
-            .as_ref()
-            .and_then(|timer| timer.deadline)
-            .is_some_and(|deadline| now >= deadline)
-    }
-
-    fn clear_sleep_timer(&mut self) {
-        if self.sleep_timer.take().is_some() {
-            self.state_revision += 1;
         }
     }
 }
@@ -317,19 +293,9 @@ impl PlaybackContext {
     }
 }
 
-struct TrackLoop {
-    source_key: String,
-    points: AbLoop,
-}
-
 struct NavigationError {
     track_id: String,
     error: String,
-}
-
-struct SleepTimer {
-    deadline: Option<Instant>,
-    after_current_track: bool,
 }
 
 struct Sample {
@@ -371,12 +337,12 @@ impl ListenSession {
         }
     }
 
-    fn observe_position(&mut self, position: f64, after_seek: bool, speed: f64) {
+    fn observe_position(&mut self, position: f64, after_seek: bool) {
         if !position.is_finite() || position < 0.0 {
             return;
         }
         if self.playing && !after_seek && position > self.position {
-            self.listened_secs += (position - self.position) / speed.clamp(0.5, 2.0);
+            self.listened_secs += position - self.position;
         }
         self.position = position;
     }
@@ -432,6 +398,17 @@ fn source_key(library: &Library, root: &Path, track: &Track) -> String {
     track_source_key(&source_prefix(library, root), &track.id)
 }
 
+pub(super) fn load_library_resume(
+    store: &dyn super::store::UserDataStore,
+    library: &Library,
+) -> Result<Option<ResumeState>, String> {
+    if let Some((root, track)) = library.folder.as_deref().zip(library.tracks.first()) {
+        store.load_resume_state_for_track(&source_key(library, root, track))
+    } else {
+        store.load_resume_state()
+    }
+}
+
 pub(super) fn find_track<'a>(library: &'a Library, id: &str) -> Result<&'a Track, String> {
     library
         .tracks
@@ -453,27 +430,15 @@ fn resume_track<'a>(library: &'a Library, resume: &ResumeState) -> Option<&'a Tr
 }
 
 impl Session {
-    fn compose_playback(&self, mut state: Playback, now: Instant) -> Playback {
+    fn compose_playback(&self, mut state: Playback) -> Playback {
         let transport = &self.transport;
         let settings = &self.audio_settings;
         let context = &transport.context;
         let current = state.track_id.is_some();
         state.volume = settings.volume;
         state.muted = settings.muted;
-        state.speed = settings.speed;
         state.repeat_mode = settings.repeat_mode;
         state.shuffle = settings.shuffle;
-        state.ab_loop = transport
-            .ab_loop
-            .as_ref()
-            .map(|looped| looped.points.clone());
-        state.sleep_timer = transport.sleep_timer.as_ref().map(|timer| SleepTimerState {
-            remaining_secs: timer.deadline.map(|deadline| {
-                let remaining = deadline.saturating_duration_since(now);
-                remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0)
-            }),
-            after_current_track: timer.after_current_track,
-        });
         state.queue_len = transport.up_next.len();
         let keys = self
             .library
@@ -596,47 +561,20 @@ impl Session {
         }
     }
 
-    fn sample_playback(&mut self, after_seek: bool, honor_loop: bool) -> Sample {
+    fn sample_playback(&mut self, after_seek: bool) -> Sample {
         let mut playback = self.audio.state();
         let finished = self.audio.take_finished();
         let mut ended = self.transport.deferred_end.take();
-        let speed = self.audio_settings.speed;
         if let Some(listen) = &mut self.transport.listening {
             if let Some((_, position)) = finished.filter(|(id, _)| *id == listen.track.id) {
-                let loop_end = self
-                    .transport
-                    .ab_loop
-                    .as_ref()
-                    .filter(|looped| looped.source_key == listen.source_key)
-                    .and_then(|looped| looped.points.end_secs);
-                let position = if honor_loop {
-                    loop_end.map_or(position, |end| position.min(end))
-                } else {
-                    position
-                };
-                listen.observe_position(position, after_seek, speed);
+                listen.observe_position(position, after_seek);
                 ended = Some(listen.resume_state());
-                if loop_end.is_some() {
-                    listen.playing = false;
-                } else {
-                    self.finish_listening();
-                }
+                self.finish_listening();
                 playback = Playback::default();
             } else if playback.track_id.as_deref() == Some(&listen.track.id)
                 && matches!(playback.phase, Phase::Playing | Phase::Paused)
             {
-                let position = if honor_loop && playback.phase == Phase::Playing {
-                    self.transport
-                        .ab_loop
-                        .as_ref()
-                        .and_then(|ab| ab.points.end_secs)
-                        .map_or(playback.position_secs, |end| {
-                            playback.position_secs.min(end)
-                        })
-                } else {
-                    playback.position_secs
-                };
-                listen.observe_position(position, after_seek, speed);
+                listen.observe_position(playback.position_secs, after_seek);
                 listen.playing = playback.phase == Phase::Playing;
             } else if ended.is_none() {
                 self.finish_listening();
@@ -670,14 +608,72 @@ impl Session {
         }
         self.finish_listening();
         self.transport.context.clear_position();
-        self.transport.clear_ab_loop();
         self.transport.advance_error = None;
         self.transport.is_favorite = false;
-        Ok(self.sample_playback(false, false))
+        Ok(self.sample_playback(false))
     }
 }
 
 impl Service {
+    pub(super) fn change_personal_profile(
+        &self,
+        change: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut session = lock(&self.session)?;
+        let now = Instant::now();
+        self.reconcile_playback(&mut session, PlaybackEvent::Observe, now)?;
+        if let Some(error) = self.checkpoint_playback(&mut session, now, true) {
+            return Err(error);
+        }
+        change()?;
+        session.transport.discard_history(None);
+        session.transport.resume = load_library_resume(self.user_data.as_ref(), &session.library)?;
+        session.transport.resume_dirty = false;
+        session.revision += 1;
+        self.apply_personal_playback_state(&mut session);
+        Ok(())
+    }
+
+    pub(super) fn refresh_personal_playback_state(&self) {
+        if let Ok(mut session) = lock(&self.session) {
+            self.apply_personal_playback_state(&mut session);
+            if !session.transport.resume_dirty {
+                if let Ok(resume) = load_library_resume(self.user_data.as_ref(), &session.library) {
+                    if session.transport.resume != resume {
+                        session.transport.resume = resume;
+                        session.transport.state_revision += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_personal_playback_state(&self, session: &mut Session) {
+        if let Some(source) = session
+            .transport
+            .listening
+            .as_ref()
+            .map(|listen| listen.source_key.clone())
+        {
+            if let Ok(value) = self.user_data.is_favorite(&source) {
+                session.refresh_current_favorite(&source, value);
+            }
+        }
+        if let Ok(settings) = self.user_data.load_audio_settings() {
+            if settings.repeat_mode != session.audio_settings.repeat_mode {
+                session.audio_settings.repeat_mode = settings.repeat_mode;
+                session.transport.state_revision += 1;
+            }
+            if settings.shuffle != session.audio_settings.shuffle {
+                session.audio_settings.shuffle = settings.shuffle;
+                session
+                    .transport
+                    .context
+                    .rebuild_order(settings.shuffle, None);
+                session.transport.state_revision += 1;
+            }
+        }
+    }
     pub fn start_playback_monitor<F>(
         self: &Arc<Self>,
         connect: impl FnOnce(mpsc::Sender<MonitorEvent>) -> F + Send + 'static,
@@ -770,33 +766,16 @@ impl Service {
         event: PlaybackEvent,
         now: Instant,
     ) -> Result<Playback, String> {
-        let explicit = matches!(
-            &event,
-            PlaybackEvent::Command(
-                Command::Play { .. }
-                    | Command::PlayContext { .. }
-                    | Command::PlayPlaylist { .. }
-                    | Command::PlayLibraryQuery { .. }
-                    | Command::QueuePlayItem { .. }
-                    | Command::QueuePlayContextIndex { .. }
-                    | Command::Stop
-                    | Command::Next
-                    | Command::Previous
-                    | Command::Seek { .. }
-                    | Command::ResumeLastPlayback
-            )
-        );
-        let timer_expired = session.transport.sleep_timer_due(now);
         let had_session = session.transport.listening.is_some();
         let pending_before = session.transport.pending.len();
         let mut checkpoint = !matches!(event, PlaybackEvent::Observe);
-        let before = session.sample_playback(false, !explicit && !timer_expired);
+        let before = session.sample_playback(false);
         let pending_end = before.finished.clone();
         let previous_revision = session.transport.state_revision;
         let handled = match event {
             PlaybackEvent::Observe => Ok(before),
             PlaybackEvent::Command(command) => {
-                self.apply_playback_command(session, command, before, now)
+                self.apply_playback_command(session, command, before)
             }
             PlaybackEvent::Publish(library) => {
                 Ok(self.replace_playback_library(session, library, before))
@@ -806,56 +785,11 @@ impl Service {
             // A rejected command must not swallow an EOF already consumed from the backend.
             session.transport.deferred_end = pending_end;
         }
-        let result = handled.and_then(|mut sample| {
-            if !explicit && session.transport.sleep_timer_due(now) {
-                let after_current_track = session
-                    .transport
-                    .sleep_timer
-                    .as_ref()
-                    .is_some_and(|timer| timer.after_current_track);
-                session.transport.clear_sleep_timer();
-                checkpoint = true;
-                if after_current_track || sample.finished.is_some() {
-                    return session.stop_playback(sample);
-                }
-                if sample.playback.phase == Phase::Playing {
-                    sample = self.pause_playback(session, sample)?;
-                    if sample.finished.is_some() {
-                        return session.stop_playback(sample);
-                    }
-                }
-                return Ok(sample);
-            }
-            if !explicit && sample.playback.phase == Phase::Playing {
-                let loop_start = session.transport.ab_loop.as_ref().and_then(|ab| {
-                    ab.points
-                        .end_secs
-                        .filter(|end| sample.playback.position_secs >= *end)
-                        .map(|_| ab.points.start_secs)
-                });
-                if let Some(start) = loop_start {
-                    // The pre-seek sample records progress up to B. The post-seek
-                    // sample establishes the new baseline without adding the jump.
-                    match self.seek(session, start) {
-                        Ok(after) => sample = after,
-                        Err(error) => {
-                            // Playback can finish while the backend is trying to seek.
-                            sample = session.sample_playback(false, true);
-                            if sample.finished.is_none() {
-                                session.transport.clear_ab_loop();
-                                return Err(error);
-                            }
-                        }
-                    }
-                }
-            }
-            Ok(self.handle_natural_end(session, sample, !explicit))
-        });
+        let result = handled.map(|sample| self.handle_natural_end(session, sample));
         checkpoint |= session.transport.pending.len() > pending_before
-            || had_session && session.transport.listening.is_none()
-            || session.transport.resume_dirty && timer_expired;
+            || had_session && session.transport.listening.is_none();
         self.checkpoint_playback(session, now, checkpoint);
-        result.map(|sample| session.compose_playback(sample.playback, now))
+        result.map(|sample| session.compose_playback(sample.playback))
     }
 
     fn replace_playback_library(
@@ -880,7 +814,6 @@ impl Service {
             before = session.stop_playback(before).unwrap_or_else(|_| {
                 session.finish_listening();
                 session.transport.advance_error = None;
-                session.transport.clear_ab_loop();
                 session.transport.is_favorite = false;
                 session.transport.context.clear_position();
                 Sample {
@@ -924,7 +857,6 @@ impl Service {
         session: &mut Session,
         command: Command,
         before: Sample,
-        now: Instant,
     ) -> Result<Sample, String> {
         let command = match command {
             Command::TogglePlayback if before.playback.phase == Phase::Playing => Command::Pause,
@@ -1047,6 +979,16 @@ impl Service {
                 self.start_context(session, context, start_track_id.as_deref())
             }
             Command::ResumeLastPlayback => self.resume_saved_playback(session),
+            Command::ResumePersonalDevice { installation } => {
+                let state = self
+                    .personal_store()?
+                    .devices()?
+                    .into_iter()
+                    .find(|device| device.installation == installation)
+                    .ok_or("На этом устройстве нет доступной позиции воспроизведения.")?
+                    .state;
+                self.resume_with_state(session, state)
+            }
             Command::Stop => session.stop_playback(before),
             Command::Next => self
                 .next_track(session, before)
@@ -1070,7 +1012,7 @@ impl Service {
             Command::Resume => {
                 session.audio.resume()?;
                 session.transport.deferred_end = before.finished;
-                let after = session.sample_playback(false, false);
+                let after = session.sample_playback(false);
                 if after.playback.phase != before.playback.phase {
                     session.transport.timeline_changed();
                 }
@@ -1079,89 +1021,11 @@ impl Service {
             Command::GetAudioSettings => Ok(before),
             Command::SetVolume { .. }
             | Command::SetMuted { .. }
-            | Command::SetPlaybackSpeed { .. }
             | Command::SetRepeatMode { .. }
             | Command::SetShuffle { .. }
             | Command::SetReplayGain { .. }
             | Command::SetEqualizer { .. } => {
                 self.set_audio_settings(session, command)?;
-                Ok(before)
-            }
-            Command::SetAbLoop {
-                start_secs,
-                end_secs,
-            } => {
-                let listen = session
-                    .transport
-                    .listening
-                    .as_ref()
-                    .ok_or("Для повтора A–B включите трек.")?;
-                let start = start_secs
-                    .or_else(|| {
-                        session
-                            .transport
-                            .ab_loop
-                            .as_ref()
-                            .map(|looped| looped.points.start_secs)
-                    })
-                    .ok_or("Укажите начало повтора A–B.")?;
-                validate_position(start)?;
-                let duration = listen
-                    .track
-                    .duration_secs
-                    .filter(|duration| *duration > 0.0);
-                if duration.is_some_and(|duration| start >= duration) {
-                    return Err("Начало повтора A–B за пределами трека.".into());
-                }
-                if let Some(end) = end_secs {
-                    validate_position(end)?;
-                    if end <= start + 0.1 || duration.is_none_or(|duration| end > duration) {
-                        return Err(
-                            "Конец повтора A–B должен быть после начала и в пределах трека.".into(),
-                        );
-                    }
-                }
-                session.transport.ab_loop = Some(TrackLoop {
-                    source_key: listen.source_key.clone(),
-                    points: AbLoop {
-                        start_secs: start,
-                        end_secs,
-                    },
-                });
-                session.transport.state_revision += 1;
-                Ok(before)
-            }
-            Command::ClearAbLoop => {
-                session.transport.clear_ab_loop();
-                Ok(before)
-            }
-            Command::SetSleepTimer {
-                minutes,
-                after_current_track,
-            } => {
-                if minutes.is_some() && after_current_track {
-                    return Err(
-                        "Выберите либо таймер в минутах, либо остановку после текущего трека."
-                            .into(),
-                    );
-                }
-                if minutes.is_some_and(|minutes| !(1..=1440).contains(&minutes))
-                    || minutes.is_none() && !after_current_track
-                {
-                    return Err(
-                        "Укажите от 1 до 1440 минут или остановку после текущего трека.".into(),
-                    );
-                }
-                session.transport.sleep_timer = Some(SleepTimer {
-                    deadline: minutes
-                        .map(|minutes| now + Duration::from_secs(u64::from(minutes) * 60)),
-                    after_current_track,
-                });
-                session.transport.state_revision += 1;
-                Ok(before)
-            }
-            Command::CancelSleepTimer => {
-                session.transport.clear_sleep_timer();
                 Ok(before)
             }
             _ => unreachable!("playback command"),
@@ -1170,7 +1034,7 @@ impl Service {
 
     fn pause_playback(&self, session: &mut Session, before: Sample) -> Result<Sample, String> {
         session.audio.pause()?;
-        let mut after = session.sample_playback(false, false);
+        let mut after = session.sample_playback(false);
         after.finished = after.finished.or(before.finished);
         if after.playback.phase != before.playback.phase {
             session.transport.timeline_changed();
@@ -1187,6 +1051,13 @@ impl Service {
     }
 
     fn set_audio_settings(&self, session: &mut Session, command: Command) -> Result<(), String> {
+        if matches!(
+            &command,
+            Command::SetVolume { .. } | Command::SetMuted { .. }
+        ) && !session.audio.supports_app_volume()
+        {
+            return Err("Громкость воспроизведения регулируется средствами устройства.".into());
+        }
         let previous = &session.audio_settings;
         let mut settings = previous.clone();
         match &command {
@@ -1197,12 +1068,6 @@ impl Service {
                 settings.volume = *volume;
             }
             Command::SetMuted { muted } => settings.muted = *muted,
-            Command::SetPlaybackSpeed { speed } => {
-                if !speed.is_finite() || !(0.5..=2.0).contains(speed) {
-                    return Err("Скорость должна быть числом от 0.5 до 2.".into());
-                }
-                settings.speed = *speed;
-            }
             Command::SetRepeatMode { mode } => settings.repeat_mode = *mode,
             Command::SetShuffle { enabled } => settings.shuffle = *enabled,
             Command::SetReplayGain { mode } => settings.replay_gain = *mode,
@@ -1229,19 +1094,37 @@ impl Service {
             }
             _ => unreachable!("audio setting command"),
         }
+        let save = |settings: &AudioSettings| {
+            let change = match &command {
+                Command::SetRepeatMode { .. } => Some(super::user_sync::Change::Controls {
+                    legacy_speed: None,
+                    repeat: Some(settings.repeat_mode),
+                    shuffle: None,
+                }),
+                Command::SetShuffle { .. } => Some(super::user_sync::Change::Controls {
+                    legacy_speed: None,
+                    repeat: None,
+                    shuffle: Some(settings.shuffle),
+                }),
+                _ => None,
+            };
+            match change {
+                Some(change) => self.user_data.save_audio_controls(settings, change),
+                None => self.user_data.save_audio_settings(settings),
+            }
+        };
         if settings == *previous {
             // A previous backend rollback may have failed. Save the applied value on retry.
-            return self.user_data.save_audio_settings(&settings);
+            return save(&settings);
         }
         let track = session
             .transport
             .listening
             .as_ref()
             .map(|listen| &listen.track);
-        let apply = |audio: &mut dyn super::ports::Audio, settings: &AudioSettings| match command {
+        let apply = |audio: &mut dyn super::ports::Audio, settings: &AudioSettings| match &command {
             Command::SetVolume { .. } => audio.set_volume(settings.volume),
             Command::SetMuted { .. } => audio.set_muted(settings.muted),
-            Command::SetPlaybackSpeed { .. } => audio.set_speed(settings.speed),
             Command::SetReplayGain { .. } | Command::SetEqualizer { .. } => audio.set_audio_dsp(
                 replay_gain(track, settings.replay_gain),
                 &settings.equalizer,
@@ -1249,7 +1132,7 @@ impl Service {
             _ => Ok(()),
         };
         apply(session.audio.as_mut(), &settings)?;
-        let write = self.user_data.save_audio_settings(&settings);
+        let write = save(&settings);
         let result = match write {
             Ok(()) => Ok(()),
             Err(error) => match apply(session.audio.as_mut(), previous) {
@@ -1265,11 +1148,7 @@ impl Service {
                 .context
                 .rebuild_order(settings.shuffle, None);
         }
-        if settings.speed != previous.speed {
-            session.transport.timeline_changed();
-        } else {
-            session.transport.state_revision += 1;
-        }
+        session.transport.state_revision += 1;
         session.audio_settings = settings;
         result
     }
@@ -1288,7 +1167,7 @@ impl Service {
             .map_or(position, |end| (end - 0.001).max(0.0));
         session.audio.seek(target)?;
         session.transport.timeline_changed();
-        Ok(session.sample_playback(true, false))
+        Ok(session.sample_playback(true))
     }
 
     fn resume_saved_playback(&self, session: &mut Session) -> Result<Sample, String> {
@@ -1297,6 +1176,14 @@ impl Service {
             .resume
             .clone()
             .ok_or("Нет сохранённой позиции.")?;
+        self.resume_with_state(session, saved_resume)
+    }
+
+    fn resume_with_state(
+        &self,
+        session: &mut Session,
+        saved_resume: ResumeState,
+    ) -> Result<Sample, String> {
         let track = resume_track(&session.library, &saved_resume)
             .ok_or("Сохранённый трек отсутствует в этой медиатеке.")?;
         let id = track.id.clone();
@@ -1521,90 +1408,32 @@ impl Service {
         session.transport.advance_error = None;
         if let Err(error) = session.audio.play(&track.id, &path) {
             let _ = session.audio.set_audio_dsp(old_gain, &settings.equalizer);
-            let sample = session.sample_playback(false, false);
+            let sample = session.sample_playback(false);
             if session.transport.listening.is_none() && sample.playback.phase == Phase::Error {
-                session.transport.clear_ab_loop();
                 session.transport.timeline_changed();
             }
             return Err(error);
         }
         session.finish_listening();
-        if session
-            .transport
-            .ab_loop
-            .as_ref()
-            .is_some_and(|looped| looped.source_key != source)
-        {
-            session.transport.clear_ab_loop();
-        }
         session.transport.timeline_changed();
         session.transport.is_favorite = favorite;
         session.transport.listening = Some(ListenSession::new(source, track, now_unix()));
         session.playing_root = Some(root);
-        Ok(session.sample_playback(false, false))
+        Ok(session.sample_playback(false))
     }
 
-    fn restart_ab_loop(
-        &self,
-        session: &mut Session,
-        id: &str,
-        start: f64,
-    ) -> Result<Sample, String> {
-        let (_, root) = Self::indexed_track(session, id)?;
-        let path = self.collection.resolve(root, id)?;
-        let root = root.to_path_buf();
-        session.audio.play(id, &path)?;
-        session.playing_root = Some(root);
-        session.transport.timeline_changed();
-        let sample = session.sample_playback(true, true);
-        if sample.finished.is_some() || start == 0.0 {
-            return Ok(sample);
-        }
-        self.seek(session, start).inspect_err(|_| {
-            let _ = session.audio.stop();
-            session.playing_root = None;
-            session.finish_listening();
-        })
-    }
-
-    fn handle_natural_end(
-        &self,
-        session: &mut Session,
-        mut sample: Sample,
-        honor_loop: bool,
-    ) -> Sample {
+    fn handle_natural_end(&self, session: &mut Session, mut sample: Sample) -> Sample {
         let mut repeated = false;
         for _ in 0..MAX_IMMEDIATE_TRANSITIONS {
             let Some(finished) = &sample.finished else {
                 return sample;
             };
             let id = finished.track_id.clone();
-            if session
-                .transport
-                .sleep_timer
-                .as_ref()
-                .is_some_and(|timer| timer.after_current_track)
-            {
-                session.transport.clear_sleep_timer();
-                break;
-            }
             if repeated {
                 break;
             }
             let resume = finished.clone();
-            let loop_start = session.transport.ab_loop.as_ref().and_then(|looped| {
-                (honor_loop
-                    && looped.source_key == finished.source_key
-                    && looped.points.end_secs.is_some())
-                .then_some(looped.points.start_secs)
-            });
-            let result = if let Some(start) = loop_start {
-                self.restart_ab_loop(session, &id, start)
-                    .map_err(|error| NavigationError {
-                        track_id: id,
-                        error,
-                    })
-            } else if session.audio_settings.repeat_mode == RepeatMode::One {
+            let result = if session.audio_settings.repeat_mode == RepeatMode::One {
                 repeated = true;
                 self.start_track(session, &id)
                     .map_err(|error| NavigationError {
@@ -1665,6 +1494,17 @@ impl Service {
         transport.last_checkpoint = Some(now);
         let mut last_error = None;
         let history = self.history.as_ref();
+        if let Some(id) = transport
+            .listening
+            .as_ref()
+            .map(|listen| listen.id.to_string())
+        {
+            match history.session_deleted(&id) {
+                Ok(true) => transport.discard_history(Some(&id)),
+                Ok(false) => {}
+                Err(error) => return Some(error),
+            }
+        }
         transport.pending.retain_mut(|listen| {
             if let Err(error) = listen.checkpoint(history) {
                 last_error = Some(error);

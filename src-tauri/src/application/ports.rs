@@ -10,13 +10,13 @@ pub trait Audio: Send {
     fn seek(&mut self, _seconds: f64) -> Result<(), String> {
         Err("Перемотка не поддерживается.".into())
     }
+    fn supports_app_volume(&self) -> bool {
+        true
+    }
     fn set_volume(&mut self, _volume: f64) -> Result<(), String> {
         Ok(())
     }
     fn set_muted(&mut self, _muted: bool) -> Result<(), String> {
-        Ok(())
-    }
-    fn set_speed(&mut self, _speed: f64) -> Result<(), String> {
         Ok(())
     }
     fn set_audio_dsp(&mut self, _gain_db: f64, _eq: &EqualizerSettings) -> Result<(), String> {
@@ -42,7 +42,6 @@ pub trait MediaInspector: Send + Sync {
         &self,
         path: &Path,
         library_root: &Path,
-        is_drive: bool,
     ) -> Result<Option<TrackLyrics>, String>;
     fn storage_info(&self, library: &Library) -> Result<StorageInfo, String>;
 }
@@ -59,7 +58,6 @@ impl MediaInspector for NoMediaInspector {
         &self,
         _path: &Path,
         _library_root: &Path,
-        _is_drive: bool,
     ) -> Result<Option<TrackLyrics>, String> {
         Ok(None)
     }
@@ -79,9 +77,7 @@ mod tests {
         let path = Path::new("song.flac");
         assert_eq!(inspector.extract_artwork(path).unwrap(), None);
         assert_eq!(
-            inspector
-                .extract_lyrics(path, Path::new("."), true)
-                .unwrap(),
+            inspector.extract_lyrics(path, Path::new(".")).unwrap(),
             None
         );
         assert_eq!(

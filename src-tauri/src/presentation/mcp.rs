@@ -170,26 +170,17 @@ const TOOLS: &[Tool] = &[
     tool("next_track", "next", "Play the next queued track or advance in the active playback context.", &[], Local),
     tool("previous_track", "previous", "Go back through playback in the active context.", &[], Local),
     tool("seek_playback", "seek", "Move within the current track, keeping its play or pause state.", &[("position_secs", Seconds, true)], Local),
-    tool("set_volume", "set_volume", "Set player volume from 0 to 1 and return playback state.", &[("volume", Float { min: 0.0, max: 1.0 }, true)], Local),
-    tool("set_muted", "set_muted", "Set whether player output is muted and return playback state.", &[("muted", Boolean, true)], Local),
-    tool("set_playback_speed", "set_playback_speed", "Set playback speed from 0.5× to 2×. Positions remain in source seconds.", &[("speed", Float { min: 0.5, max: 2.0 }, true)], Local),
+    tool("set_volume", "set_volume", "Set desktop player volume from 0 to 1 and return playback state. Android and iOS use the system media volume.", &[("volume", Float { min: 0.0, max: 1.0 }, true)], Local),
+    tool("set_muted", "set_muted", "Mute or unmute desktop player output and return playback state. Android and iOS use the system media volume.", &[("muted", Boolean, true)], Local),
     tool("set_repeat_mode", "set_repeat_mode", "Turn repeat off, repeat the active context, or repeat the current track.", &[("mode", Enum(&["off", "all", "one"]), true)], Local),
     tool("set_shuffle", "set_shuffle", "Enable or disable shuffled playback of the active context.", &[("enabled", Boolean, true)], Local),
-    tool("get_audio_settings", "get_audio_settings", "Read playback speed, volume, mute, shuffle, repeat, ReplayGain and equalizer settings.", &[], ReadLocal),
+    tool("get_audio_settings", "get_audio_settings", "Read playback volume, mute, shuffle, repeat, ReplayGain and equalizer settings.", &[], ReadLocal),
     tool("set_replay_gain", "set_replay_gain", "Choose volume normalization using track or album ReplayGain tags, or turn it off.", &[("mode", Enum(&["off", "track", "album"]), true)], Local),
     tool("set_equalizer", "set_equalizer", "Enable or disable the equalizer and select a preset. Supply ten band gains in dB for the custom preset.", &[
         ("enabled", Boolean, true),
         ("preset", Enum(&["flat", "bass_boost", "vocal", "acoustic", "electronic", "rock", "classical", "late_night", "custom"]), true),
         ("bands", FloatArray { len: 10, min: -12.0, max: 12.0 }, false),
     ], Local),
-    tool("set_ab_loop", "set_ab_loop", "Mark the start and optional end of a passage to repeat in the current track. Omit start_secs to reuse the existing start.", &[
-        ("start_secs", Seconds, false), ("end_secs", Seconds, false),
-    ], Local),
-    tool("clear_ab_loop", "clear_ab_loop", "Clear the current track's A–B loop.", &[], Local),
-    tool("set_sleep_timer", "set_sleep_timer", "Choose either minutes to pause and preserve the track and A–B loop for Resume, or after_current_track to stop at natural EOF before the next track. These options are mutually exclusive.", &[
-        ("minutes", Integer { min: 1, max: 1440 }, false), ("after_current_track", Boolean, false),
-    ], Local),
-    tool("cancel_sleep_timer", "cancel_sleep_timer", "Cancel the active sleep timer.", &[], Local),
     tool("play_context", "play_context", "Start playback in a library, album, artist, genre, favorites, playlist, smart playlist or explicit track list. Use id or name to select a collection and start_track_id to start within it.", &[
         ("kind", Enum(&["library", "album", "artist", "genre", "favorites", "playlist", "smart_playlist", "custom"]), true),
         ("id", Text, false), ("name", Text, false), ("track_ids", Paths, false), ("start_track_id", Text, false),
@@ -212,7 +203,7 @@ const TOOLS: &[Tool] = &[
     ], Local),
     tool("get_favorites", "get_favorites", "Read favorite tracks available in the active library.", &[], ReadLocal),
     tool("set_favorite", "set_favorite", "Set or remove a track's favorite flag.", &[("track_id", Text, true), ("favorite", Boolean, true)], Local),
-    tool("toggle_favorite", "toggle_favorite", "Toggle a track's favorite flag and return its new value.", &[("track_id", Text, true)], Local),
+    tool("toggle_favorite", "toggle_favorite", "Toggle a track's favorite flag. In a shared profile, reuse request_id (UUID) to retry the same logical request.", &[("track_id", Text, true),("request_id",Text,false)], Local),
     tool("list_playlists", "list_playlists", "List saved playlist summaries for this device.", &[], ReadLocal),
     tool("get_playlist", "get_playlist", "Read a saved playlist and its ordered entries, including unavailable tracks.", &[("id", Text, true)], ReadLocal),
     tool("create_playlist", "create_playlist", "Create a saved playlist with an optional description.", &[("name", Text, true), ("description", Text, false)], Local),
@@ -231,24 +222,29 @@ const TOOLS: &[Tool] = &[
     tool("get_smart_playlist", "get_smart_playlist", "Read tracks in an automatically generated collection.", &[
         ("kind", Enum(&["favorites", "most_played", "recently_played", "unplayed", "hi_res_lossless"]), true),
     ], ReadLocal),
-    tool("list_albums", "list_albums", "List albums in the active library with album keys and source quality summaries.", &[], ReadLocal),
+    tool("list_albums", "list_albums", "List albums in the active library with album keys and source quality summaries, including the personal album Избранное.", &[], ReadLocal),
+    tool("get_album_tracks", "get_album_tracks", "Read an album's tracks in playback order by key from list_albums.", &[("id", Text, true)], ReadLocal),
+    tool("set_album_track", "set_album_track", "Add or remove a track in the personal album Избранное (personal:favorites). Set included to the desired membership.", &[
+        ("id", Text, true), ("track_id", Text, true), ("included", Boolean, true),
+    ], Local),
     tool("list_artists", "list_artists", "List artists in the active library with track and album counts.", &[], ReadLocal),
     tool("list_genres", "list_genres", "List tagged genres in the active library with track counts.", &[], ReadLocal),
     tool("get_listening_history", "listening_history", "Read this device's listening totals and recent sessions with their track metadata. Filter by title, artist or album. Newest first, default page size 50.", &[
         ("query", Text, false), ("offset", INDEX, false), ("limit", PAGE_SIZE, false),
     ], ReadLocal),
-    tool("get_listening_stats", "listening_stats", "Read listening totals, top tracks, artists and albums, and daily activity. Omit days for all time. Limit defaults to 10 per top list.", &[
+    tool("get_listening_stats", "listening_stats", "Read listening totals, top tracks, artists and albums, and daily activity. Omit days for all time. Limit defaults to 10 per top list. Set include_track_metrics for counts, time and last start keyed by active library track ID. An absent ID has no plays in the period.", &[
         ("days", Integer { min: 1, max: 3650 }, false), ("limit", Integer { min: 1, max: 100 }, false),
+        ("include_track_metrics", Boolean, false),
     ], ReadLocal),
-    tool("delete_history_entry", "delete_history_entry", "Delete one listening session on this device.", &[("session_id", Text, true)], Local),
-    tool("clear_listening_history", "clear_listening_history", "Delete all listening sessions on this device.", &[], Local),
-    tool("get_library", "library_query", "Read cached tracks with source audio metadata. Search titles, artists, albums, genres and codecs, filter and sort the matches, and page the results. Default page size is 50.", &[
+    tool("delete_history_entry", "delete_history_entry", "Delete one listening session from the active profile. In a shared profile, this deletion syncs to other devices.", &[("session_id", Text, true)], Local),
+    tool("get_library", "library_query", "Read cached tracks with source audio metadata. Filter and sort the matches, and page the results. Set around_track_id to read the page containing that track if it matches the filters. Default page size is 50.", &[
         ("query", Text, false),
         ("artist", Text, false), ("album", Text, false), ("genre", Text, false), ("codec", Text, false),
         ("lossless_only", Boolean, false), ("hi_res_only", Boolean, false), ("favorites_only", Boolean, false),
         ("sort_by", LIBRARY_SORT_BY, false),
         ("sort_dir", Enum(&["asc", "desc"]), false),
         ("offset", INDEX, false), ("limit", PAGE_SIZE, false),
+        ("around_track_id", Text, false),
     ], ReadLocal),
     tool("play_library_query", "play_library_query", "Play all tracks matching the library filters in the requested sort order. Optionally set the first track and context name.", &[
         ("query", Text, false),
@@ -259,18 +255,22 @@ const TOOLS: &[Tool] = &[
     ], Local),
     tool("get_track_artwork", "get_track_artwork", "Read embedded artwork availability and metadata for a cached track. Set include_data to true for base64 image data.", &[("id", Text, true), ("include_data", Boolean, false)], ReadLocal),
     tool("get_track_lyrics", "get_track_lyrics", "Read lyrics available for a cached track, including timing when present.", &[("id", Text, true)], ReadLocal),
-    tool("list_bookmarks", "list_bookmarks", "Read saved bookmarks. Optionally restrict results to a track ID.", &[("track_id", Text, false)], ReadLocal),
-    tool("add_bookmark", "add_bookmark", "Save a labeled position in source seconds for an active library track.", &[("track_id", Text, true), ("position_secs", Seconds, true), ("label", Text, true)], Local),
-    tool("delete_bookmark", "delete_bookmark", "Delete a bookmark by its ID.", &[("id", Text, true)], Local),
     tool("get_storage_info", "get_storage_info", "Read local database and library storage usage, duration and format counts.", &[], ReadLocal),
     tool("get_library_revision", "revision", "Read the current library revision in this FEOMS process.", &[], ReadLocal),
-    tool("set_local_folder", "set_folder", "Choose and scan an absolute path to a local music folder (desktop only).", &[("path", Text, true)], Local),
-    tool("refresh_library", "refresh", "Rescan the active library on the device.", &[], Local),
     tool("get_drive_downloads", "drive_downloads", "Read per-track download states and byte counts. By default the page follows the active transfer. Set offset to inspect another part of the queue.", &[
         ("offset", INDEX, false),
         ("limit", PAGE_SIZE, false),
     ], ReadLocal),
     tool("get_drive_status", "drive_status", "Read Google Drive connection, folders and sync status.", &[], ReadLocal),
+    tool("get_personal_sync_status", "personal_sync_status", "Read the active personal profile, Drive authorization, pending operations, and repair status.", &[], ReadLocal),
+    tool("preview_personal_sync", "personal_sync_preview", "Read the verified Google account and count which local records are eligible to import.", &[], ReadDrive),
+    tool("enable_personal_sync", "personal_sync_enable", "Select an explicitly authorized Google profile. Set account to the verified key from preview, and import to explicitly include eligible local data.", &[("account",Text,true),("import",Boolean,true)], Drive),
+    tool("use_local_personal_profile", "personal_sync_disable", "Switch to the device-only profile. Retain the Google profile and its unsent operations.", &[], Local),
+    tool("sync_personal_data", "personal_sync_now", "Reconcile the selected profile with Google Drive and publish pending personal operations.", &[], Drive),
+    tool("backup_personal_data", "personal_sync_snapshot", "Publish a verified SQLite recovery snapshot for the selected profile.", &[], Drive),
+    tool("recover_personal_data", "personal_sync_recover", "Explicitly restore missing data from this local replica to its Google account after verified Drive loss. Pass the account key shown in sync status.", &[("account",Text,true)], Drive),
+    tool("list_personal_resume_devices", "personal_sync_devices", "List saved playback positions from other installations of the selected profile.", &[], ReadLocal),
+    tool("resume_from_personal_device", "resume_personal_device", "Continue playback at the saved position of the selected installation.", &[("installation",Text,true)], Local),
     tool("check_drive_changes", "drive_check", "Wake the automatic Drive check. Returns immediately. Use get_drive_status to observe sync.", &[], Drive),
     tool("connect_google_drive", "drive_connect", "Start Google Drive authorization. The user may need to consent in the system UI.", &[], Drive),
     tool("disconnect_google_drive", "drive_disconnect", "Disconnect Google Drive and retain the downloaded library.", &[], Drive),
@@ -368,6 +368,11 @@ const RESOURCES: &[(&str, &str, &str)] = &[
     ("feoms://playlists", "Saved playlists", "list_playlists"),
     ("feoms://favorites", "Favorite tracks", "get_favorites"),
     ("feoms://stats", "Listening statistics", "listening_stats"),
+    (
+        "feoms://personal-sync",
+        "Personal data sync",
+        "personal_sync_status",
+    ),
     (
         "feoms://audio-settings",
         "Audio settings",
@@ -549,7 +554,7 @@ fn tool_error(message: &str) -> Value {
 
 fn tool_result(op: &str, value: Value) -> Value {
     match op {
-        "set_folder" | "refresh" | "drive_sync" => json!({
+        "drive_sync" => json!({
             "folder": value["folder"],
             "drive": value["drive"],
             "skipped": value["skipped"],

@@ -5,7 +5,8 @@ use crate::{
         UserDataStore, ARTWORK_CACHE_BYTES, INVALID_PLAYLIST_POSITION, UNKNOWN_PLAYLIST,
         UNKNOWN_PLAYLIST_ITEM,
     },
-    domain::{AudioSettings, Bookmark, ResumeState},
+    application::user_sync::{self, Change, OrderEdit},
+    domain::{AudioSettings, ResumeState},
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{de::DeserializeOwned, Serialize};
@@ -38,15 +39,6 @@ pub(super) const SCHEMA_V2: &str = "
         fallback_album TEXT
     );
     CREATE INDEX playlist_items_order ON playlist_items (playlist_id, position);
-    CREATE TABLE bookmarks (
-        id TEXT PRIMARY KEY NOT NULL,
-        source_key TEXT NOT NULL,
-        track_id TEXT NOT NULL,
-        position_secs REAL NOT NULL CHECK (position_secs >= 0),
-        label TEXT NOT NULL,
-        created_at INTEGER NOT NULL CHECK (created_at >= 0)
-    );
-    CREATE INDEX bookmarks_track ON bookmarks (source_key, created_at DESC);
     CREATE TABLE artwork_cache (
         cache_key TEXT PRIMARY KEY NOT NULL,
         mime_type TEXT NOT NULL,
@@ -115,9 +107,35 @@ impl DeviceDatabase {
         transaction.commit().map_err(database_error)?;
         Ok(result)
     }
+
+    fn edit_shared_playlist(
+        &self,
+        id: &str,
+        edit: impl FnOnce(&StoredPlaylist) -> Result<Option<Change>, String>,
+    ) -> Result<StoredPlaylist, String> {
+        let mut db = self.lock()?;
+        let tx = db.transaction().map_err(database_error)?;
+        let before = load_playlist(&tx, id)?.ok_or(UNKNOWN_PLAYLIST)?;
+        if let Some(change) = edit(&before)? {
+            self.record(&tx, change, false)?;
+        }
+        let after = load_playlist(&tx, id)?.ok_or(UNKNOWN_PLAYLIST)?;
+        tx.commit().map_err(database_error)?;
+        Ok(after)
+    }
+
+    fn commit_change(&self, change: Change) -> Result<(), String> {
+        let mut db = self.lock()?;
+        let tx = db.transaction().map_err(database_error)?;
+        self.record(&tx, change, false)?;
+        tx.commit().map_err(database_error)
+    }
 }
 
-fn load_playlist(connection: &Connection, id: &str) -> Result<Option<StoredPlaylist>, String> {
+pub(super) fn load_playlist(
+    connection: &Connection,
+    id: &str,
+) -> Result<Option<StoredPlaylist>, String> {
     let playlist = connection
         .query_row(
             "SELECT name, description, created_at, updated_at FROM playlists WHERE id = ?1",
@@ -159,6 +177,37 @@ fn load_playlist(connection: &Connection, id: &str) -> Result<Option<StoredPlayl
     Ok(Some(playlist))
 }
 
+fn insert_playlist_items(
+    tx: &Transaction<'_>,
+    playlist_id: &str,
+    items: &[StoredPlaylistItem],
+    start: usize,
+) -> Result<(), String> {
+    let mut insert = tx
+        .prepare(
+            "INSERT INTO playlist_items (item_id, playlist_id, position, source_key, track_id,
+            added_at, fallback_title, fallback_artist, fallback_album)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )
+        .map_err(database_error)?;
+    for (offset, item) in items.iter().enumerate() {
+        insert
+            .execute(params![
+                item.item_id,
+                playlist_id,
+                start + offset,
+                item.source_key,
+                item.track_id,
+                item.added_at,
+                item.fallback_title,
+                item.fallback_artist,
+                item.fallback_album
+            ])
+            .map_err(database_error)?;
+    }
+    Ok(())
+}
+
 impl UserDataStore for DeviceDatabase {
     fn get_meta(&self, key: &str) -> Result<Option<String>, String> {
         self.lock()?
@@ -181,33 +230,115 @@ impl UserDataStore for DeviceDatabase {
     }
 
     fn load_audio_settings(&self) -> Result<AudioSettings, String> {
-        let settings: AudioSettings = self.preference("audio")?.unwrap_or_default();
+        let mut settings: AudioSettings = self.preference("audio")?.unwrap_or_default();
+        self.merged_controls(&mut settings)?;
         Ok(settings.sanitized())
     }
 
     fn save_audio_settings(&self, settings: &AudioSettings) -> Result<(), String> {
-        self.save_preference("audio", Some(&settings.sanitized()))
+        let mut settings = settings.sanitized();
+        if self.personal_profile()?.identity().is_some() {
+            let device: AudioSettings = self.preference("audio")?.unwrap_or_default();
+            settings.repeat_mode = device.repeat_mode;
+            settings.shuffle = device.shuffle;
+        }
+        self.save_preference("audio", Some(&settings))
+    }
+
+    fn save_audio_controls(&self, settings: &AudioSettings, change: Change) -> Result<(), String> {
+        let profile = self.personal_profile()?;
+        if profile.identity().is_some() {
+            profile.commit_change(change)
+        } else {
+            self.save_preference("audio", Some(&settings.sanitized()))
+        }
     }
 
     fn load_resume_state(&self) -> Result<Option<ResumeState>, String> {
-        self.preference("resume")
+        self.personal_profile()?.preference("resume")
+    }
+
+    fn load_resume_state_for_track(&self, source_key: &str) -> Result<Option<ResumeState>, String> {
+        self.profile_for_track(source_key)?.preference("resume")
     }
 
     fn save_resume_state(&self, state: Option<&ResumeState>) -> Result<(), String> {
         if let Some(state) = state {
             validate_position(state.position_secs)?;
         }
-        self.save_preference("resume", state)
+        let profile = match state {
+            Some(state) => self.profile_for_track(&state.source_key)?,
+            None => self.personal_profile()?,
+        };
+        if let Some(identity) = profile.identity() {
+            let mut db = profile.lock()?;
+            let tx = db.transaction().map_err(database_error)?;
+            let current = tx
+                .query_row(
+                    "SELECT value FROM user_preferences WHERE key='resume'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(database_error)?;
+            let next = state
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(database_error)?;
+            if current != next {
+                profile.save_draft(
+                    &tx,
+                    &format!("resume:{}", identity.installation),
+                    &Change::Resume {
+                        installation: identity.installation.clone(),
+                        state: state.cloned(),
+                    },
+                )?;
+                if let Some(json) = next {
+                    tx.execute(
+                        "INSERT INTO user_preferences VALUES ('resume',?1)
+                        ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        [json],
+                    )
+                    .map_err(database_error)?;
+                } else {
+                    tx.execute("DELETE FROM user_preferences WHERE key='resume'", [])
+                        .map_err(database_error)?;
+                }
+            }
+            return tx.commit().map_err(database_error);
+        }
+        profile.save_preference("resume", state)
     }
 
     fn list_favorites(&self) -> Result<Vec<(String, u64)>, String> {
-        let connection = self.lock()?;
-        query_rows(
+        let profile = self.personal_profile()?;
+        let connection = profile.lock()?;
+        let mut favorites: Vec<(String, u64)> = query_rows(
             &connection,
             "SELECT source_key, added_at FROM favorites ORDER BY added_at DESC, source_key",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
-        )
+        )?;
+        drop(connection);
+        if let Some(identity) = profile
+            .identity()
+            .filter(|_| !std::sync::Arc::ptr_eq(&self.0, &profile.0))
+        {
+            let local = self.lock()?;
+            let rows = query_rows(
+                &local,
+                "SELECT source_key, added_at FROM favorites",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get(1)?)),
+            )?;
+            favorites.extend(
+                rows.into_iter()
+                    .filter(|(key, _)| !user_sync::portable_key(&identity.account, key)),
+            );
+            favorites.sort_by(|(a, at), (b, bt)| bt.cmp(at).then_with(|| a.cmp(b)));
+        }
+        Ok(favorites)
     }
 
     fn set_favorite(
@@ -216,7 +347,16 @@ impl UserDataStore for DeviceDatabase {
         favorite: bool,
         added_at: u64,
     ) -> Result<bool, String> {
-        let connection = self.lock()?;
+        let profile = self.profile_for_track(source_key)?;
+        if profile.identity().is_some() {
+            profile.commit_change(Change::Favorite {
+                source: source_key.into(),
+                value: favorite,
+                at: added_at,
+            })?;
+            return Ok(favorite);
+        }
+        let connection = profile.lock()?;
         if favorite {
             connection.execute(
                 "INSERT INTO favorites (source_key, added_at) VALUES (?1, ?2)
@@ -231,17 +371,19 @@ impl UserDataStore for DeviceDatabase {
     }
 
     fn is_favorite(&self, source_key: &str) -> Result<bool, String> {
-        self.lock()?
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM favorites WHERE source_key = ?1)",
-                [source_key],
-                |row| row.get(0),
-            )
-            .map_err(database_error)
+        let profile = self.profile_for_track(source_key)?;
+        let db = profile.lock()?;
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM favorites WHERE source_key = ?1)",
+            [source_key],
+            |row| row.get(0),
+        )
+        .map_err(database_error)
     }
 
     fn list_playlists(&self) -> Result<Vec<StoredPlaylistSummary>, String> {
-        let connection = self.lock()?;
+        let profile = self.personal_profile()?;
+        let connection = profile.lock()?;
         query_rows(
             &connection,
             "SELECT p.id, p.name, p.description, COUNT(i.item_id), p.created_at, p.updated_at
@@ -262,7 +404,8 @@ impl UserDataStore for DeviceDatabase {
     }
 
     fn get_playlist(&self, id: &str) -> Result<Option<StoredPlaylist>, String> {
-        let mut connection = self.lock()?;
+        let profile = self.personal_profile()?;
+        let mut connection = profile.lock()?;
         let transaction = connection.transaction().map_err(database_error)?;
         load_playlist(&transaction, id)
     }
@@ -274,21 +417,61 @@ impl UserDataStore for DeviceDatabase {
         description: Option<&str>,
         now: u64,
     ) -> Result<StoredPlaylist, String> {
-        self.lock()?
-            .execute(
+        self.create_playlist_with_items(id, name, description, &[], now)
+    }
+
+    fn create_playlist_with_items(
+        &self,
+        id: &str,
+        name: &str,
+        description: Option<&str>,
+        items: &[StoredPlaylistItem],
+        now: u64,
+    ) -> Result<StoredPlaylist, String> {
+        let profile = self.personal_profile()?;
+        let mut db = profile.lock()?;
+        let tx = db.transaction().map_err(database_error)?;
+        if profile.identity().is_some() {
+            if load_playlist(&tx, id)?.is_some() {
+                return Err("Плейлист уже существует.".into());
+            }
+            profile.record(
+                &tx,
+                Change::Playlist {
+                    id: id.into(),
+                    name: Some(name.into()),
+                    description: description.map(str::to_owned),
+                    description_changed: true,
+                    created: now,
+                    updated: now,
+                },
+                false,
+            )?;
+            if !items.is_empty() {
+                profile.record(
+                    &tx,
+                    Change::PlaylistOrder {
+                        id: id.into(),
+                        updated: now,
+                        edit: OrderEdit::Add {
+                            items: items.to_vec(),
+                        },
+                    },
+                    false,
+                )?;
+            }
+        } else {
+            tx.execute(
                 "INSERT INTO playlists (id, name, description, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?4)",
+                 VALUES (?1, ?2, ?3, ?4, ?4)",
                 params![id, name, description, now],
             )
             .map_err(database_error)?;
-        Ok(StoredPlaylist {
-            id: id.into(),
-            name: name.into(),
-            description: description.map(str::to_owned),
-            created_at: now,
-            updated_at: now,
-            items: Vec::new(),
-        })
+            insert_playlist_items(&tx, id, items, 0)?;
+        }
+        let playlist = load_playlist(&tx, id)?.ok_or(UNKNOWN_PLAYLIST)?;
+        tx.commit().map_err(database_error)?;
+        Ok(playlist)
     }
 
     fn update_playlist(
@@ -298,7 +481,24 @@ impl UserDataStore for DeviceDatabase {
         description: Option<&str>,
         now: u64,
     ) -> Result<StoredPlaylist, String> {
-        self.edit_playlist(id, now, |tx| {
+        let profile = self.personal_profile()?;
+        if profile.identity().is_some() {
+            return profile.edit_shared_playlist(id, |playlist| {
+                let name = (playlist.name != name).then(|| name.to_owned());
+                let description_changed = playlist.description.as_deref() != description;
+                Ok(
+                    (name.is_some() || description_changed).then_some(Change::Playlist {
+                        id: id.into(),
+                        name,
+                        description: description.map(str::to_owned),
+                        description_changed,
+                        created: playlist.created_at,
+                        updated: now,
+                    }),
+                )
+            });
+        }
+        profile.edit_playlist(id, now, |tx| {
             tx.execute(
                 "UPDATE playlists SET name = ?2, description = ?3 WHERE id = ?1",
                 params![id, name, description],
@@ -309,10 +509,80 @@ impl UserDataStore for DeviceDatabase {
     }
 
     fn delete_playlist(&self, id: &str) -> Result<bool, String> {
-        self.lock()?
-            .execute("DELETE FROM playlists WHERE id = ?1", [id])
+        let profile = self.personal_profile()?;
+        let mut db = profile.lock()?;
+        if profile.identity().is_some() {
+            let tx = db.transaction().map_err(database_error)?;
+            let exists = load_playlist(&tx, id)?.is_some();
+            if exists {
+                profile.record(&tx, Change::DeletePlaylist { id: id.into() }, false)?;
+            }
+            tx.commit().map_err(database_error)?;
+            return Ok(exists);
+        }
+        db.execute("DELETE FROM playlists WHERE id = ?1", [id])
             .map(|count| count > 0)
             .map_err(database_error)
+    }
+
+    fn toggle_favorite(
+        &self,
+        source_key: &str,
+        at: u64,
+        request_id: Option<&str>,
+    ) -> Result<bool, String> {
+        let profile = self.profile_for_track(source_key)?;
+        if profile.identity().is_none() {
+            return self.set_favorite(source_key, !self.is_favorite(source_key)?, at);
+        }
+        if request_id.is_some_and(|id| uuid::Uuid::parse_str(id).is_err()) {
+            return Err("Идентификатор запроса должен быть UUID.".into());
+        }
+        let mut db = profile.lock()?;
+        let tx = db.transaction().map_err(database_error)?;
+        if let Some(id) = request_id {
+            let previous: Option<(String, bool)> = tx
+                .query_row(
+                    "SELECT source,result FROM sync_requests WHERE id=?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(database_error)?;
+            if let Some((source, value)) = previous {
+                return if source == source_key {
+                    Ok(value)
+                } else {
+                    Err("UUID уже связан с другим запросом.".into())
+                };
+            }
+        }
+        let current: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM favorites WHERE source_key=?1)",
+                [source_key],
+                |row| row.get(0),
+            )
+            .map_err(database_error)?;
+        let value = !current;
+        profile.record(
+            &tx,
+            Change::Favorite {
+                source: source_key.into(),
+                value,
+                at,
+            },
+            false,
+        )?;
+        if let Some(id) = request_id {
+            tx.execute(
+                "INSERT INTO sync_requests VALUES (?1,?2,?3)",
+                params![id, source_key, value],
+            )
+            .map_err(database_error)?;
+        }
+        tx.commit().map_err(database_error)?;
+        Ok(value)
     }
 
     fn add_playlist_items(
@@ -321,7 +591,27 @@ impl UserDataStore for DeviceDatabase {
         items: &[StoredPlaylistItem],
         now: u64,
     ) -> Result<StoredPlaylist, String> {
-        self.edit_playlist(playlist_id, now, |tx| {
+        let profile = self.personal_profile()?;
+        if let Some(identity) = profile.identity() {
+            if items
+                .iter()
+                .any(|item| !user_sync::portable_key(&identity.account, &item.source_key))
+            {
+                return Err(
+                    "Общие плейлисты принимают треки из Google Drive этого аккаунта.".into(),
+                );
+            }
+            return profile.edit_shared_playlist(playlist_id, |_| {
+                Ok((!items.is_empty()).then(|| Change::PlaylistOrder {
+                    id: playlist_id.into(),
+                    updated: now,
+                    edit: OrderEdit::Add {
+                        items: items.to_vec(),
+                    },
+                }))
+            });
+        }
+        profile.edit_playlist(playlist_id, now, |tx| {
             let start: usize = tx
                 .query_row(
                     "SELECT COUNT(*) FROM playlist_items WHERE playlist_id = ?1",
@@ -329,27 +619,7 @@ impl UserDataStore for DeviceDatabase {
                     |row| row.get(0),
                 )
                 .map_err(database_error)?;
-            let mut insert = tx.prepare(
-                "INSERT INTO playlist_items (item_id, playlist_id, position, source_key, track_id,
-                    added_at, fallback_title, fallback_artist, fallback_album)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            ).map_err(database_error)?;
-            for (offset, item) in items.iter().enumerate() {
-                insert
-                    .execute(params![
-                        item.item_id,
-                        playlist_id,
-                        start + offset,
-                        item.source_key,
-                        item.track_id,
-                        item.added_at,
-                        item.fallback_title,
-                        item.fallback_artist,
-                        item.fallback_album
-                    ])
-                    .map_err(database_error)?;
-            }
-            Ok(())
+            insert_playlist_items(tx, playlist_id, items, start)
         })
     }
 
@@ -359,7 +629,22 @@ impl UserDataStore for DeviceDatabase {
         item_id: &str,
         now: u64,
     ) -> Result<StoredPlaylist, String> {
-        self.edit_playlist(playlist_id, now, |tx| {
+        let profile = self.personal_profile()?;
+        if profile.identity().is_some() {
+            return profile.edit_shared_playlist(playlist_id, |playlist| {
+                if !playlist.items.iter().any(|item| item.item_id == item_id) {
+                    return Err(UNKNOWN_PLAYLIST_ITEM.into());
+                }
+                Ok(Some(Change::PlaylistOrder {
+                    id: playlist_id.into(),
+                    updated: now,
+                    edit: OrderEdit::Remove {
+                        item: item_id.into(),
+                    },
+                }))
+            });
+        }
+        profile.edit_playlist(playlist_id, now, |tx| {
             let position: usize = tx
                 .query_row(
                     "DELETE FROM playlist_items WHERE playlist_id = ?1 AND item_id = ?2
@@ -386,7 +671,35 @@ impl UserDataStore for DeviceDatabase {
         movement: ItemMove,
         now: u64,
     ) -> Result<StoredPlaylist, String> {
-        self.edit_playlist(playlist_id, now, |tx| {
+        let profile = self.personal_profile()?;
+        if profile.identity().is_some() {
+            return profile.edit_shared_playlist(playlist_id, |playlist| {
+                let mut order: Vec<_> = playlist
+                    .items
+                    .iter()
+                    .map(|item| item.item_id.clone())
+                    .collect();
+                let (from, to) = movement.indices(
+                    order.len(),
+                    |id| Ok(order.iter().position(|item| item == id)),
+                    UNKNOWN_PLAYLIST_ITEM,
+                    INVALID_PLAYLIST_POSITION,
+                )?;
+                if from == to {
+                    return Ok(None);
+                }
+                let item = order.remove(from);
+                Ok(Some(Change::PlaylistOrder {
+                    id: playlist_id.into(),
+                    updated: now,
+                    edit: OrderEdit::Move {
+                        item,
+                        before: order.get(to).cloned(),
+                    },
+                }))
+            });
+        }
+        profile.edit_playlist(playlist_id, now, |tx| {
             let count: usize = tx
                 .query_row(
                     "SELECT COUNT(*) FROM playlist_items WHERE playlist_id = ?1",
@@ -419,52 +732,6 @@ impl UserDataStore for DeviceDatabase {
             .map_err(database_error)?;
             Ok(())
         })
-    }
-
-    fn list_bookmarks(&self, source_key: Option<&str>) -> Result<Vec<Bookmark>, String> {
-        let connection = self.lock()?;
-        query_rows(
-            &connection,
-            "SELECT id, source_key, track_id, position_secs, label, created_at FROM bookmarks
-             WHERE ?1 IS NULL OR source_key = ?1 ORDER BY created_at DESC, id",
-            [source_key],
-            |row| {
-                Ok(Bookmark {
-                    id: row.get(0)?,
-                    source_key: row.get(1)?,
-                    track_id: row.get(2)?,
-                    position_secs: row.get(3)?,
-                    label: row.get(4)?,
-                    created_at: row.get(5)?,
-                })
-            },
-        )
-    }
-
-    fn add_bookmark(&self, bookmark: &Bookmark) -> Result<(), String> {
-        validate_position(bookmark.position_secs)?;
-        self.lock()?
-            .execute(
-                "INSERT INTO bookmarks (id, source_key, track_id, position_secs, label, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    bookmark.id,
-                    bookmark.source_key,
-                    bookmark.track_id,
-                    bookmark.position_secs,
-                    bookmark.label,
-                    bookmark.created_at
-                ],
-            )
-            .map_err(database_error)?;
-        Ok(())
-    }
-
-    fn delete_bookmark(&self, id: &str) -> Result<bool, String> {
-        self.lock()?
-            .execute("DELETE FROM bookmarks WHERE id = ?1", [id])
-            .map(|count| count > 0)
-            .map_err(database_error)
     }
 
     fn get_cached_artwork(

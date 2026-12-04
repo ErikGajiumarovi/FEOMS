@@ -1,8 +1,8 @@
 use super::probe::local_media_path;
 use crate::application::ports::Audio;
 use crate::domain::{
-    compute_dsp_preamp_db, sanitized_gain_db, sanitized_speed, sanitized_volume, EqualizerSettings,
-    Phase, Playback, EQUALIZER_FREQUENCIES,
+    compute_dsp_preamp_db, sanitized_gain_db, sanitized_volume, EqualizerSettings, Phase, Playback,
+    EQUALIZER_FREQUENCIES,
 };
 use libloading::Library;
 use std::ffi::{c_char, c_int, c_ulong, c_void, CStr, CString};
@@ -481,7 +481,6 @@ pub struct AudioEngine {
     finished: Option<(String, f64)>,
     volume: f64,
     muted: bool,
-    speed: f64,
     gain_db: f64,
     equalizer: EqualizerSettings,
 }
@@ -496,7 +495,6 @@ impl Default for AudioEngine {
             finished: None,
             volume: 1.0,
             muted: false,
-            speed: 1.0,
             gain_db: 0.0,
             equalizer: EqualizerSettings::default(),
         }
@@ -538,7 +536,7 @@ impl AudioEngine {
         let mut player = Mpv::new(self.api.as_ref().unwrap().clone())?;
         player.set_double(c"volume", self.volume * 100.0)?;
         player.set_flag(c"mute", self.muted)?;
-        player.set_double(c"speed", self.speed)?;
+        player.set_double(c"speed", 1.0)?;
         let graph = build_af_graph(self.gain_db, &self.equalizer);
         player.set_string(c"af", graph.as_deref().unwrap_or(""))?;
         let outcome = player.load(&local_path)?;
@@ -549,7 +547,6 @@ impl AudioEngine {
         Playback {
             volume: self.volume,
             muted: self.muted,
-            speed: self.speed,
             ..Playback::default()
         }
     }
@@ -735,16 +732,6 @@ impl Audio for AudioEngine {
         Ok(())
     }
 
-    fn set_speed(&mut self, speed: f64) -> Result<(), String> {
-        let speed = sanitized_speed(speed);
-        if let Some(player) = &self.player {
-            player.set_double(c"speed", speed)?;
-        }
-        self.speed = speed;
-        self.playback.speed = speed;
-        Ok(())
-    }
-
     fn set_audio_dsp(&mut self, gain_db: f64, equalizer: &EqualizerSettings) -> Result<(), String> {
         let gain_db = sanitized_gain_db(gain_db);
         let equalizer = equalizer.sanitized();
@@ -875,14 +862,12 @@ mod tests {
         let mut audio = AudioEngine::new();
         audio.set_volume(0.28).unwrap();
         audio.set_muted(true).unwrap();
-        audio.set_speed(1.4).unwrap();
         audio.stop().unwrap();
         assert_eq!(
             audio.state(),
             Playback {
                 volume: 0.28,
                 muted: true,
-                speed: 1.4,
                 ..Playback::default()
             }
         );
@@ -915,7 +900,6 @@ mod tests {
             let mut audio = AudioEngine::new();
             audio.set_volume(0.35).unwrap();
             audio.set_muted(true).unwrap();
-            audio.set_speed(1.2).unwrap();
             audio.set_audio_dsp(-3.0, &eq).unwrap();
             audio.play(format, &path).unwrap();
             let state = audio.state();
@@ -923,10 +907,9 @@ mod tests {
             let player = audio.player.as_ref().unwrap();
             assert_eq!(player.seconds(c"volume"), Some(35.0));
             assert_eq!(player.flag(c"mute"), Some(true));
-            assert_eq!(player.seconds(c"speed"), Some(1.2));
+            assert_eq!(player.seconds(c"speed"), Some(1.0));
 
             audio.set_volume(0.61).unwrap();
-            audio.set_speed(0.75).unwrap();
             audio
                 .set_audio_dsp(0.0, &EqualizerSettings::default())
                 .unwrap();
@@ -934,16 +917,13 @@ mod tests {
             let player = audio.player.as_ref().unwrap();
             assert_eq!(player.seconds(c"volume"), Some(61.0));
             assert_eq!(player.flag(c"mute"), Some(false));
-            assert_eq!(player.seconds(c"speed"), Some(0.75));
+            assert_eq!(player.seconds(c"speed"), Some(1.0));
             audio.pause().unwrap();
             audio.seek(1.5).unwrap();
             let state = audio.state();
             assert_eq!(state.phase, Phase::Paused);
             assert!((state.position_secs - 1.5).abs() < 0.1);
-            assert_eq!(
-                (state.volume, state.muted, state.speed),
-                (0.61, false, 0.75)
-            );
+            assert_eq!((state.volume, state.muted), (0.61, false));
             audio.stop().unwrap();
         }
     }

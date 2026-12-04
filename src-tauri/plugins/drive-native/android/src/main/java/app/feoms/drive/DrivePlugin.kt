@@ -24,18 +24,24 @@ import com.google.android.gms.common.api.Scope
 import com.google.android.gms.tasks.Task
 
 private const val DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"
+private const val PERSONAL_SCOPE = "https://www.googleapis.com/auth/drive.appdata"
 private const val DRIVE_READONLY = "https://www.googleapis.com/auth/drive.readonly"
 private const val CONNECTED = "connected"
 private const val GRANTED_SCOPE = "granted_scope"
+private const val PERSONAL_GRANTED = "personal_scope"
 
 @TauriPlugin
 class DrivePlugin(private val activity: Activity) : Plugin(activity) {
     private val context = activity.applicationContext
     private val preferences = context.getSharedPreferences("feoms-drive", Context.MODE_PRIVATE)
     private val client by lazy { Identity.getAuthorizationClient(context) }
-    private val scopes = listOf(Scope(DRIVE_SCOPE))
+    private val scopes = listOf(Scope(DRIVE_SCOPE), Scope(PERSONAL_SCOPE))
     private val authorization = AuthorizationRequest.builder()
         .setRequestedScopes(scopes)
+        .setOptOutIncludingGrantedScopes(true)
+        .build()
+    private val audioAuthorization = AuthorizationRequest.builder()
+        .setRequestedScopes(listOf(Scope(DRIVE_SCOPE)))
         .setOptOutIncludingGrantedScopes(true)
         .build()
 
@@ -117,15 +123,17 @@ class DrivePlugin(private val activity: Activity) : Plugin(activity) {
             return@runOnUiThread
         }
 
-        complete(invoke, { client.authorize(authorization) }) { result ->
+        val request = if (preferences.getBoolean(PERSONAL_GRANTED, false)) authorization else audioAuthorization
+        complete(invoke, { client.authorize(request) }) { result ->
             val token = driveAccessToken(result)
             if (token == null) {
                 lastAccessToken = null
-                preferences.edit().remove(GRANTED_SCOPE).apply()
+                preferences.edit().remove(PERSONAL_GRANTED)
+                    .apply { if (request == audioAuthorization) remove(GRANTED_SCOPE) }.apply()
                 rejectReconnect(invoke)
                 return@complete
             }
-
+            preferences.edit().putBoolean(PERSONAL_GRANTED, result.grantedScopes.contains(PERSONAL_SCOPE)).apply()
             lastAccessToken = token
             finish()
             invoke.resolve(JSObject().put("token", token))
@@ -173,7 +181,8 @@ class DrivePlugin(private val activity: Activity) : Plugin(activity) {
             return
         }
 
-        preferences.edit().putBoolean(CONNECTED, true).putString(GRANTED_SCOPE, DRIVE_SCOPE).apply()
+        preferences.edit().putBoolean(CONNECTED, true).putString(GRANTED_SCOPE, DRIVE_SCOPE)
+            .putBoolean(PERSONAL_GRANTED, result.grantedScopes.contains(PERSONAL_SCOPE)).apply()
         lastAccessToken = token
         finish()
         resolveStatus(invoke)
@@ -186,7 +195,7 @@ class DrivePlugin(private val activity: Activity) : Plugin(activity) {
 
     private fun clearConnection() {
         lastAccessToken = null
-        preferences.edit().remove(CONNECTED).remove(GRANTED_SCOPE).apply()
+        preferences.edit().remove(CONNECTED).remove(GRANTED_SCOPE).remove(PERSONAL_GRANTED).apply()
     }
 
     private fun configured(): Boolean = BuildConfig.GOOGLE_DRIVE_CONFIGURED &&
@@ -198,6 +207,7 @@ class DrivePlugin(private val activity: Activity) : Plugin(activity) {
             JSObject()
                 .put("configured", configured)
                 .put("connected", configured && hasFullScope)
+                .put("personal_scope", configured && hasFullScope && preferences.getBoolean(PERSONAL_GRANTED, false))
                 .put("needs_reconnect", configured && needsReconnect),
         )
     }

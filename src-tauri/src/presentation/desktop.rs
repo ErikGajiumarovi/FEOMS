@@ -8,7 +8,6 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
-use tauri::Manager;
 use tauri::State;
 #[cfg(desktop)]
 use tauri_plugin_dialog::DialogExt;
@@ -19,31 +18,6 @@ pub async fn execute(command: Command, service: State<'_, Arc<Service>>) -> Resu
     tauri::async_runtime::spawn_blocking(move || service.execute(command))
         .await
         .map_err(|e| e.to_string())?
-}
-
-#[cfg(desktop)]
-#[tauri::command]
-pub async fn choose_folder(app: tauri::AppHandle) -> Result<Option<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        app.dialog()
-            .file()
-            .blocking_pick_folder()
-            .map(|folder| {
-                let path = folder.into_path().map_err(|e| e.to_string())?;
-                path.into_os_string()
-                    .into_string()
-                    .map_err(|_| "Путь к папке должен быть в UTF-8.".to_owned())
-            })
-            .transpose()
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[cfg(mobile)]
-#[tauri::command]
-pub fn choose_folder() -> Result<Option<String>, String> {
-    Err("На мобильном устройстве выберите папку Google Drive.".into())
 }
 
 #[cfg(desktop)]
@@ -83,60 +57,6 @@ pub async fn choose_audio_files(app: tauri::AppHandle) -> Result<Vec<String>, St
 #[tauri::command]
 pub fn choose_audio_files() -> Result<Vec<String>, String> {
     Err("Загрузка файлов с телефона пока не поддерживается. Добавьте треки в папку FEOMS в Google Drive или с компьютера.".into())
-}
-
-#[cfg(desktop)]
-#[tauri::command]
-pub async fn reveal_in_folder(
-    track_id: String,
-    service: State<'_, Arc<Service>>,
-) -> Result<(), String> {
-    let service = Arc::clone(&service);
-    tauri::async_runtime::spawn_blocking(move || {
-        let path = service.resolve_track_path(&track_id)?;
-        reveal_path(&path).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[cfg(all(desktop, target_os = "macos"))]
-fn reveal_path(path: &Path) -> std::io::Result<()> {
-    let status = std::process::Command::new("/usr/bin/open")
-        .arg("-R")
-        .arg(path)
-        .status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(std::io::Error::other(format!(
-            "Finder не открыл файл ({status})."
-        )))
-    }
-}
-
-#[cfg(all(desktop, windows))]
-fn reveal_path(path: &Path) -> std::io::Result<()> {
-    let mut selection = std::ffi::OsString::from("/select,");
-    selection.push(path);
-    std::process::Command::new("explorer.exe")
-        .arg(selection)
-        .spawn()?;
-    Ok(())
-}
-
-#[cfg(all(desktop, not(any(target_os = "macos", windows))))]
-fn reveal_path(path: &Path) -> std::io::Result<()> {
-    let folder = path
-        .parent()
-        .ok_or_else(|| std::io::Error::other("Не найдена папка трека."))?;
-    open::that_detached(folder)
-}
-
-#[cfg(mobile)]
-#[tauri::command]
-pub fn reveal_in_folder() -> Result<(), String> {
-    Err("Показать файл трека в папке можно только на компьютере.".into())
 }
 
 #[derive(Serialize)]
@@ -312,86 +232,6 @@ pub fn save_playlist_m3u() -> Result<bool, String> {
 }
 
 #[cfg(desktop)]
-#[tauri::command]
-pub async fn save_history_export(
-    app: tauri::AppHandle,
-    format: String,
-    query: Option<String>,
-    service: State<'_, Arc<Service>>,
-) -> Result<bool, String> {
-    let (name, label, extension) = match format.as_str() {
-        "json" => ("feoms-history.json", "JSON", "json"),
-        "csv" => ("feoms-history.csv", "CSV", "csv"),
-        _ => return Err("Формат экспорта истории должен быть JSON или CSV.".into()),
-    };
-    let service = Arc::clone(&service);
-    tauri::async_runtime::spawn_blocking(move || {
-        let history = service.export_listening_history(query.as_deref())?;
-        let content = match extension {
-            "json" => serde_json::to_vec_pretty(&history).map_err(|e| e.to_string())?,
-            _ => history_csv(&history.entries).into_bytes(),
-        };
-        save_export(&app, name, label, &[extension], &content)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[cfg(mobile)]
-#[tauri::command]
-pub fn save_history_export() -> Result<bool, String> {
-    Err("Сохранение истории в файл доступно только на компьютере.".into())
-}
-
-#[cfg(desktop)]
-fn history_csv(entries: &[crate::application::listening::ListenEntry]) -> String {
-    fn cell(text: &str) -> String {
-        let prefix = if text.starts_with(['=', '+', '-', '@', '\t', '\r']) {
-            "'"
-        } else {
-            ""
-        };
-        format!("\"{prefix}{}\"", text.replace('"', "\"\""))
-    }
-
-    let mut csv =
-        String::from("session_id,started_at,listened_ms,track_id,title,artist,album,codec\r\n");
-    for entry in entries {
-        let track = &entry.track;
-        csv.push_str(
-            &[
-                cell(&entry.session_id),
-                entry.started_at.to_string(),
-                entry.listened_ms.to_string(),
-                cell(&track.id),
-                cell(&track.title),
-                cell(track.artist.as_deref().unwrap_or("")),
-                cell(track.album.as_deref().unwrap_or("")),
-                cell(&track.codec),
-            ]
-            .join(","),
-        );
-        csv.push_str("\r\n");
-    }
-    csv
-}
-
-#[cfg(desktop)]
-fn save_export(
-    app: &tauri::AppHandle,
-    name: &str,
-    label: &str,
-    extensions: &[&str],
-    content: &[u8],
-) -> Result<bool, String> {
-    let Some(path) = pick_export_path(app, name, label, extensions)? else {
-        return Ok(false);
-    };
-    fs::write(path, content).map_err(|e| e.to_string())?;
-    Ok(true)
-}
-
-#[cfg(desktop)]
 fn pick_export_path(
     app: &tauri::AppHandle,
     name: &str,
@@ -407,17 +247,10 @@ fn pick_export_path(
         .transpose()
 }
 
-// Called only after an explicit reveal in the local app window.
-#[tauri::command]
-pub fn agent_connection(app: tauri::AppHandle) -> Result<super::discovery::Discovery, String> {
-    let dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
-    super::discovery::read(&dir).map_err(|e| e.to_string())
-}
-
 #[cfg(all(test, desktop))]
 mod tests {
     use super::*;
-    use crate::{application::listening::ListenEntry, domain::Track};
+    use crate::domain::Track;
 
     #[test]
     fn m3u_import_accepts_utf8_within_the_limit_and_requires_a_regular_file() {
@@ -436,32 +269,6 @@ mod tests {
         assert!(read_m3u_file(&path).is_ok());
         fs::write(&path, vec![b'a'; 48 * 1024 + 1]).unwrap();
         assert!(read_m3u_file(&path).is_err());
-    }
-
-    #[test]
-    fn history_csv_quotes_fields_and_escapes_spreadsheet_formulas() {
-        let entry = ListenEntry {
-            session_id: "=one".into(),
-            source_key: "internal".into(),
-            available_track_id: None,
-            track: Track {
-                id: "+two".into(),
-                title: "-three, \"four\"\r\nfive".into(),
-                artist: Some("@six".into()),
-                album: Some("\tseven".into()),
-                codec: "\reight".into(),
-                ..Track::default()
-            },
-            started_at: 1,
-            listened_ms: 2,
-        };
-        assert_eq!(
-            history_csv(&[entry]),
-            concat!(
-                "session_id,started_at,listened_ms,track_id,title,artist,album,codec\r\n",
-                "\"'=one\",1,2,\"'+two\",\"'-three, \"\"four\"\"\r\nfive\",\"'@six\",\"'\tseven\",\"'\reight\"\r\n"
-            )
-        );
     }
 
     #[test]

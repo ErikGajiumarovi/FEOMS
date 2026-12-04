@@ -3,11 +3,53 @@ use crate::search::search_text;
 use crate::{
     application::listening::{ListenEntry, ListeningHistory, ListeningStore, TrackPlayCounts},
     domain::{
-        AlbumPlayStat, ArtistPlayStat, DailyListeningStat, ListeningStats, Track, TrackPlayStat,
+        AlbumPlayStat, ArtistPlayStat, DailyListeningStat, ListeningStats, Track,
+        TrackListeningMetrics, TrackPlayStat,
     },
 };
-use rusqlite::{params, Row};
+use rusqlite::{params, Connection, Row};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+pub(super) fn write_checkpoint(
+    connection: &Connection,
+    session_id: &str,
+    source_key: &str,
+    track: &Track,
+    started_at: u64,
+    listened_ms: u64,
+) -> Result<(), String> {
+    if listened_ms == 0 {
+        return Ok(());
+    }
+    let metadata = serde_json::to_string(track).map_err(database_error)?;
+    let changed = connection
+        .execute(
+            "INSERT INTO listening_sessions
+                    (session_id, source_key, track_id, track_metadata, started_at, listened_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (session_id) DO UPDATE SET
+                    listened_ms = MAX(listening_sessions.listened_ms, excluded.listened_ms)
+                 WHERE listening_sessions.source_key = excluded.source_key
+                    AND listening_sessions.track_id = excluded.track_id
+                    AND listening_sessions.started_at = excluded.started_at",
+            params![
+                session_id,
+                source_key,
+                track.id,
+                metadata,
+                started_at,
+                listened_ms
+            ],
+        )
+        .map_err(database_error)?;
+    if changed == 0 {
+        return Err(
+            "Сеанс прослушивания уже связан с другим треком, источником или временем начала."
+                .into(),
+        );
+    }
+    Ok(())
+}
 
 impl ListeningStore for DeviceDatabase {
     fn checkpoint(
@@ -18,42 +60,58 @@ impl ListeningStore for DeviceDatabase {
         started_at: u64,
         listened_ms: u64,
     ) -> Result<(), String> {
-        if listened_ms == 0 {
-            return Ok(());
-        }
-        let metadata = serde_json::to_string(track).map_err(database_error)?;
-        let changed = self
-            .lock()?
-            .execute(
-                "INSERT INTO listening_sessions
-                    (session_id, source_key, track_id, track_metadata, started_at, listened_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT (session_id) DO UPDATE SET
-                    listened_ms = MAX(listening_sessions.listened_ms, excluded.listened_ms)
-                 WHERE listening_sessions.source_key = excluded.source_key
-                    AND listening_sessions.track_id = excluded.track_id
-                    AND listening_sessions.started_at = excluded.started_at",
-                params![
-                    session_id,
-                    source_key,
-                    track.id,
-                    metadata,
-                    started_at,
-                    listened_ms
-                ],
-            )
-            .map_err(database_error)?;
-        if changed == 0 {
-            return Err(
-                "Сеанс прослушивания уже связан с другим треком, источником или временем начала."
-                    .into(),
+        let profile = self.profile_for_track(source_key)?;
+        let mut connection = profile.lock()?;
+        if profile.identity().is_none() {
+            return write_checkpoint(
+                &connection,
+                session_id,
+                source_key,
+                track,
+                started_at,
+                listened_ms,
             );
         }
-        Ok(())
+        let tx = connection.transaction().map_err(database_error)?;
+        let tombstone: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sync_deleted
+            WHERE kind='listen' AND id=?1)",
+                [session_id],
+                |row| row.get(0),
+            )
+            .map_err(database_error)?;
+        if !tombstone && listened_ms > 0 {
+            let mut track = track.clone();
+            track.id = track.id.replace('\\', "/");
+            write_checkpoint(&tx, session_id, source_key, &track, started_at, listened_ms)?;
+            let (actual_metadata, actual_ms): (String, u64) = tx
+                .query_row(
+                    "SELECT track_metadata,listened_ms FROM listening_sessions WHERE session_id=?1",
+                    [session_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(database_error)?;
+            profile.save_draft(
+                &tx,
+                session_id,
+                &crate::application::user_sync::Change::Listen {
+                    id: session_id.into(),
+                    source: source_key.into(),
+                    track: Box::new(
+                        serde_json::from_str(&actual_metadata).map_err(database_error)?,
+                    ),
+                    started_at,
+                    milliseconds: actual_ms,
+                },
+            )?;
+        }
+        tx.commit().map_err(database_error)
     }
 
     fn history(&self, offset: u32, limit: u32) -> Result<ListeningHistory, String> {
-        let mut connection = self.lock()?;
+        let profile = self.personal_profile()?;
+        let mut connection = profile.lock()?;
         let transaction = connection.transaction().map_err(database_error)?;
         let (total_ms, total_sessions) = transaction
             .query_row(
@@ -62,11 +120,16 @@ impl ListeningStore for DeviceDatabase {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .map_err(database_error)?;
+        let tie_break = if profile.identity().is_some() {
+            "session_id"
+        } else {
+            "sequence"
+        };
         let mut statement = transaction
-            .prepare(
+            .prepare(&format!(
                 "SELECT session_id, source_key, track_metadata, started_at, listened_ms
-                 FROM listening_sessions ORDER BY started_at DESC, sequence DESC LIMIT ?1 OFFSET ?2",
-            )
+                 FROM listening_sessions ORDER BY started_at DESC, {tie_break} DESC LIMIT ?1 OFFSET ?2",
+            ))
             .map_err(database_error)?;
         let mut rows = statement
             .query(params![limit, offset])
@@ -93,55 +156,70 @@ impl ListeningStore for DeviceDatabase {
         if terms.is_empty() {
             return self.history(offset, limit);
         }
-        let connection = self.lock()?;
-        filtered_history(&connection, &terms, offset, limit as usize)
+        let profile = self.personal_profile()?;
+        let connection = profile.lock()?;
+        filtered_history(
+            &connection,
+            &terms,
+            offset,
+            limit as usize,
+            profile.identity().is_some(),
+        )
     }
 
-    fn export_history(&self, query: Option<&str>) -> Result<ListeningHistory, String> {
-        let query = search_text(query.unwrap_or_default());
-        let terms: Vec<_> = query.split_whitespace().collect();
-        let mut connection = self.lock()?;
-        let transaction = connection.transaction().map_err(database_error)?;
-        filtered_history(&transaction, &terms, 0, usize::MAX)
-    }
-
-    fn stats(&self, days: Option<u32>, limit: u32) -> Result<ListeningStats, String> {
+    fn stats(
+        &self,
+        days: Option<u32>,
+        limit: u32,
+        include_track_metrics: bool,
+    ) -> Result<ListeningStats, String> {
         let today = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(database_error)?
             .as_secs()
             / SECONDS_PER_DAY;
-        self.stats_at(days, limit, today)
+        self.personal_profile()?
+            .stats_at(days, limit, today, include_track_metrics)
     }
 
     fn track_play_counts(&self) -> Result<TrackPlayCounts, String> {
-        let connection = self.lock()?;
-        let counts = query_rows(
-            &connection,
-            "SELECT source_key, COUNT(*), SUM(listened_ms), MAX(started_at)
-             FROM listening_sessions GROUP BY source_key",
-            [],
-            |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?, row.get(3)?))),
-        )?;
-        Ok(counts.into_iter().collect())
+        let profile = self.personal_profile()?;
+        let connection = profile.lock()?;
+        track_play_counts(&connection, 0, i64::MAX as u64)
     }
 
     fn delete_session(&self, session_id: &str) -> Result<bool, String> {
-        self.lock()?
-            .execute(
-                "DELETE FROM listening_sessions WHERE session_id = ?1",
-                [session_id],
-            )
-            .map(|count| count > 0)
-            .map_err(database_error)
+        let profile = self.personal_profile()?;
+        if profile.identity().is_some() {
+            return profile.delete_shared_listen(session_id);
+        }
+        let db = profile.lock()?;
+        db.execute(
+            "DELETE FROM listening_sessions WHERE session_id = ?1",
+            [session_id],
+        )
+        .map(|count| count > 0)
+        .map_err(database_error)
     }
 
-    fn clear_history(&self) -> Result<u64, String> {
-        self.lock()?
-            .execute("DELETE FROM listening_sessions", [])
-            .map(|count| count as u64)
-            .map_err(database_error)
+    fn session_deleted(&self, session_id: &str) -> Result<bool, String> {
+        self.has_deleted_listen(session_id)
     }
+}
+
+fn track_play_counts(
+    connection: &Connection,
+    start: u64,
+    end: u64,
+) -> Result<TrackPlayCounts, String> {
+    let counts = query_rows(
+        connection,
+        "SELECT source_key, COUNT(*), SUM(listened_ms), MAX(started_at)
+         FROM listening_sessions WHERE started_at BETWEEN ?1 AND ?2 GROUP BY source_key",
+        params![start, end],
+        |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?, row.get(3)?))),
+    )?;
+    Ok(counts.into_iter().collect())
 }
 
 fn filtered_history(
@@ -149,12 +227,14 @@ fn filtered_history(
     terms: &[&str],
     offset: u32,
     limit: usize,
+    shared: bool,
 ) -> Result<ListeningHistory, String> {
+    let tie_break = if shared { "session_id" } else { "sequence" };
     let mut statement = connection
-        .prepare(
+        .prepare(&format!(
             "SELECT session_id, source_key, track_metadata, started_at, listened_ms
-             FROM listening_sessions ORDER BY started_at DESC, sequence DESC",
-        )
+             FROM listening_sessions ORDER BY started_at DESC, {tie_break} DESC",
+        ))
         .map_err(database_error)?;
     let mut rows = statement.query([]).map_err(database_error)?;
     let mut result = ListeningHistory::default();
@@ -181,7 +261,7 @@ fn filtered_history(
     Ok(result)
 }
 
-fn listen_entry(row: &Row<'_>) -> Result<ListenEntry, String> {
+pub(super) fn listen_entry(row: &Row<'_>) -> Result<ListenEntry, String> {
     let metadata: String = row.get(2).map_err(database_error)?;
     Ok(ListenEntry {
         session_id: row.get(0).map_err(database_error)?,
@@ -201,6 +281,7 @@ impl DeviceDatabase {
         days: Option<u32>,
         limit: u32,
         today: u64,
+        include_track_metrics: bool,
     ) -> Result<ListeningStats, String> {
         let mut connection = self.lock()?;
         let tx = connection.transaction().map_err(database_error)?;
@@ -220,12 +301,13 @@ impl DeviceDatabase {
             .map_err(database_error)?;
         let top_tracks = query_rows(
             &tx,
-            "WITH stats AS (
+            &format!(
+                "WITH stats AS (
                 SELECT source_key, track_id, track_metadata,
                     COUNT(*) OVER (PARTITION BY source_key) AS play_count,
                     SUM(listened_ms) OVER (PARTITION BY source_key) AS total_ms,
                     ROW_NUMBER() OVER (
-                        PARTITION BY source_key ORDER BY started_at DESC, sequence DESC
+                        PARTITION BY source_key ORDER BY started_at DESC, {} DESC
                     ) AS latest
                 FROM listening_sessions WHERE started_at BETWEEN ?1 AND ?2
              )
@@ -233,6 +315,12 @@ impl DeviceDatabase {
                 json_extract(track_metadata, '$.artist'), json_extract(track_metadata, '$.album'),
                 play_count, total_ms FROM stats WHERE latest = 1
              ORDER BY play_count DESC, total_ms DESC, source_key LIMIT ?3",
+                if self.identity().is_some() {
+                    "session_id"
+                } else {
+                    "sequence"
+                }
+            ),
             params![start, end, limit],
             |row| {
                 Ok(TrackPlayStat {
@@ -321,6 +409,25 @@ impl DeviceDatabase {
             };
             expected = previous;
         }
+        let track_metrics = if include_track_metrics {
+            Some(
+                track_play_counts(&tx, start, end)?
+                    .into_iter()
+                    .map(|(key, (play_count, total_ms, last_played_at))| {
+                        (
+                            key,
+                            TrackListeningMetrics {
+                                play_count,
+                                total_ms,
+                                last_played_at,
+                            },
+                        )
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
         Ok(ListeningStats {
             period_days: days,
             total_ms,
@@ -331,6 +438,7 @@ impl DeviceDatabase {
             top_artists,
             top_albums,
             daily_activity,
+            track_metrics,
         })
     }
 }

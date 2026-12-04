@@ -2,7 +2,7 @@ use super::{collection, local_files, probe};
 use crate::application::ports::MediaInspector;
 use crate::domain::{Library, LyricLine, StorageInfo, TrackLyrics};
 use std::fs;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 
 pub(super) const MAX_LYRICS_BYTES: usize = 512 * 1024;
@@ -33,23 +33,11 @@ impl MediaInspector for PlatformMediaInspector {
         &self,
         path: &Path,
         library_root: &Path,
-        is_drive: bool,
     ) -> Result<Option<TrackLyrics>, String> {
         let root = local_files::canonical_local(library_root).map_err(|e| e.to_string())?;
         let path = local_media_path(path).map_err(|e| e.to_string())?;
         if !path.starts_with(&root) || !root.is_dir() {
             return Err("Файл больше не находится в выбранной папке.".into());
-        }
-
-        if !is_drive {
-            for (extension, source) in [("lrc", "sidecar_lrc"), ("txt", "sidecar_txt")] {
-                let candidate = path.with_extension(extension);
-                if let Some(lyrics) =
-                    read_sidecar(&candidate, &root).and_then(|text| parse_lyrics(&text, source))
-                {
-                    return Ok(Some(lyrics));
-                }
-            }
         }
 
         #[cfg(desktop)]
@@ -69,19 +57,10 @@ impl MediaInspector for PlatformMediaInspector {
             .folder
             .as_deref()
             .and_then(|path| local_files::canonical_local(path).ok());
-        let drive_root = local_files::canonical_local(&self.profile_dir.join("drive")).ok();
-        let cache_roots = match (
-            drive_root,
-            root.as_ref().filter(|_| library.drive.is_none()),
-        ) {
-            (Some(drive), Some(local)) if drive.starts_with(local) => vec![local.clone()],
-            (Some(drive), Some(local)) if !local.starts_with(&drive) => vec![drive, local.clone()],
-            (Some(drive), _) => vec![drive],
-            (None, local) => local.cloned().into_iter().collect(),
-        };
+        let cache_root = local_files::canonical_local(&self.profile_dir.join("drive")).ok();
         let mut info = StorageInfo {
             database_bytes,
-            cache_disk_bytes: tree_bytes(cache_roots),
+            cache_disk_bytes: tree_bytes(cache_root.into_iter().collect()),
             track_count: library.tracks.len(),
             ..StorageInfo::default()
         };
@@ -199,193 +178,6 @@ pub(super) fn parse_gain(text: &str) -> Option<f64> {
         .map_or(text, |_| text[..text.len() - 2].trim_end());
     let db: f64 = value.parse().ok()?;
     db.is_finite().then(|| db.clamp(-30.0, 30.0))
-}
-
-fn read_sidecar(candidate: &Path, root: &Path) -> Option<String> {
-    let file = open_sidecar(candidate, root)?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_LYRICS_BYTES as u64 {
-        return None;
-    }
-    let mut text = String::new();
-    file.take(MAX_LYRICS_BYTES as u64 + 1)
-        .read_to_string(&mut text)
-        .ok()?;
-    (text.len() <= MAX_LYRICS_BYTES).then_some(text)
-}
-
-#[cfg(unix)]
-fn open_sidecar(candidate: &Path, root: &Path) -> Option<fs::File> {
-    use std::{
-        ffi::CString,
-        os::{
-            fd::{AsRawFd, FromRawFd},
-            unix::{ffi::OsStrExt, fs::OpenOptionsExt},
-        },
-        path::Component,
-    };
-
-    let mut components = candidate.strip_prefix(root).ok()?.components().peekable();
-    let mut directory = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(root)
-        .ok()?;
-    while let Some(Component::Normal(component)) = components.next() {
-        let name = CString::new(component.as_bytes()).ok()?;
-        let final_component = components.peek().is_none();
-        let kind = if final_component {
-            libc::O_NONBLOCK
-        } else {
-            libc::O_DIRECTORY
-        };
-        // Keep the parent open through each lookup and reject symlinks at every step.
-        let fd = unsafe {
-            libc::openat(
-                directory.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | kind,
-            )
-        };
-        if fd < 0 {
-            return None;
-        }
-        // A successful openat transfers ownership of the new descriptor.
-        let opened = unsafe { fs::File::from_raw_fd(fd) };
-        if final_component {
-            return Some(opened);
-        }
-        directory = opened;
-    }
-    None
-}
-
-#[cfg(windows)]
-fn open_sidecar(candidate: &Path, root: &Path) -> Option<fs::File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    };
-
-    let path = local_files::canonical_local(candidate).ok()?;
-    if !path.starts_with(root) {
-        return None;
-    }
-    let open_directory = |path: &Path| {
-        fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .open(path)
-            .ok()
-    };
-    let directory = open_directory(root)?;
-    if !directory.metadata().ok()?.is_dir() {
-        return None;
-    }
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .open(path)
-        .ok()?;
-    let file_path = windows_final_path(&file)?;
-    let root_path = windows_final_path(&directory)?;
-    if !windows_final_path_is_within(&file_path, &root_path) {
-        return None;
-    }
-    let root_path = Path::new(&root_path);
-    let depth = root_path.components().count();
-    let ancestor = Path::new(&file_path)
-        .ancestors()
-        .skip(1)
-        .find(|path| path.components().count() == depth)?;
-    // Windows also supports case-sensitive directories. If the normalized
-    // casing differs, confirm that the corresponding ancestor is the same file.
-    if ancestor.as_os_str() != root_path.as_os_str() {
-        let ancestor = open_directory(ancestor)?;
-        if windows_file_id(&ancestor)? != windows_file_id(&directory)? {
-            return None;
-        }
-    }
-    Some(file)
-}
-
-#[cfg(windows)]
-fn windows_file_id(file: &fs::File) -> Option<(u32, u32, u32)> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-    };
-
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // The handle remains open and info has the expected writable layout.
-    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
-    (ok != 0).then_some((
-        info.dwVolumeSerialNumber,
-        info.nFileIndexHigh,
-        info.nFileIndexLow,
-    ))
-}
-
-#[cfg(windows)]
-fn windows_final_path(file: &fs::File) -> Option<String> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED, VOLUME_NAME_DOS,
-    };
-
-    let mut buffer = vec![0u16; 260];
-    loop {
-        // The file owns a valid handle and the length describes the writable buffer.
-        let length = unsafe {
-            GetFinalPathNameByHandleW(
-                file.as_raw_handle(),
-                buffer.as_mut_ptr(),
-                buffer.len().try_into().ok()?,
-                FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
-            )
-        } as usize;
-        if length == 0 {
-            return None;
-        }
-        if length < buffer.len() {
-            return String::from_utf16(&buffer[..length]).ok();
-        }
-        buffer.resize(length.checked_add(1)?, 0);
-    }
-}
-
-#[cfg(any(windows, test))]
-fn windows_final_path_is_within(file: &str, root: &str) -> bool {
-    fn components(path: &str) -> impl Iterator<Item = &str> {
-        let verbatim = path.strip_prefix(r"\\?\");
-        let path = verbatim.unwrap_or(path);
-        let unc = match verbatim {
-            Some(path) => path
-                .split_once('\\')
-                .and_then(|(prefix, rest)| prefix.eq_ignore_ascii_case("UNC").then_some(rest)),
-            None => path.strip_prefix(r"\\"),
-        };
-        // Keep UNC and drive-letter paths in distinct namespaces.
-        unc.map(|_| "")
-            .into_iter()
-            .chain(unc.unwrap_or(path).trim_end_matches('\\').split('\\'))
-    }
-
-    let mut file = components(file);
-    components(root).all(|part| {
-        file.next().is_some_and(|value| {
-            value.eq_ignore_ascii_case(part) || value.to_uppercase() == part.to_uppercase()
-        })
-    }) && file.next().is_some_and(|part| !part.is_empty())
-}
-
-#[cfg(not(any(unix, windows)))]
-fn open_sidecar(candidate: &Path, root: &Path) -> Option<fs::File> {
-    let path = local_files::canonical_local(candidate).ok()?;
-    path.starts_with(root)
-        .then(|| fs::File::open(path).ok())
-        .flatten()
 }
 
 fn parse_lyrics(text: &str, source: &str) -> Option<TrackLyrics> {
@@ -516,35 +308,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn windows_final_path_requires_a_strict_component_boundary() {
-        assert!(windows_final_path_is_within(
-            r"\\?\C:\Music\Disc\song.lrc",
-            r"c:\music\"
-        ));
-        assert!(windows_final_path_is_within(
-            r"c:\MÜSIC\song.lrc",
-            r"\\?\C:\müsic"
-        ));
-        assert!(windows_final_path_is_within(
-            r"C:\Music\song.lrc",
-            r"\\?\c:\"
-        ));
-        assert!(windows_final_path_is_within(
-            r"\\?\UNC\host\share\song.lrc",
-            r"\\HOST\Share"
-        ));
-        assert!(!windows_final_path_is_within(
-            r"C:\music2\song.lrc",
-            r"\\?\C:\music"
-        ));
-        assert!(!windows_final_path_is_within(r"\\?\C:\music", r"C:\music"));
-        assert!(!windows_final_path_is_within(
-            r"D:\music\song.lrc",
-            r"C:\music"
-        ));
-    }
-
-    #[test]
     fn parses_sorted_lrc_with_multiple_timestamps_and_offset() {
         let lyrics = parse_lyrics(
             "\u{feff}[ar:Artist]\r\n[ti:Title]\n[01:02.50][00:12.00] Chorus\n\n\
@@ -586,73 +349,6 @@ mod tests {
         assert!(parse_lyrics("\u{feff}\n [ar:Artist]\n[00:01] \n", "embedded").is_none());
         assert!(parse_timestamp("00:60").is_none());
         assert!(parse_timestamp("00:12.x").is_none());
-    }
-
-    #[test]
-    fn chooses_local_lrc_then_txt_and_skips_excessive_sidecars_and_drive_sidecars() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("library");
-        fs::create_dir(&root).unwrap();
-        let track = root.join("song.flac");
-        fs::write(&track, []).unwrap();
-        fs::write(track.with_extension("lrc"), "[00:01]LRC").unwrap();
-        fs::write(track.with_extension("txt"), "Text").unwrap();
-        let inspector = PlatformMediaInspector::new(temp.path().into(), temp.path().join("db"));
-
-        let local = inspector
-            .extract_lyrics(&track, &root, false)
-            .unwrap()
-            .unwrap();
-        assert_eq!(local.source, "sidecar_lrc");
-        assert!(local.synced);
-        assert_eq!(inspector.extract_lyrics(&track, &root, true).unwrap(), None);
-
-        fs::File::create(track.with_extension("lrc"))
-            .unwrap()
-            .set_len(MAX_LYRICS_BYTES as u64 + 1)
-            .unwrap();
-        let fallback = inspector
-            .extract_lyrics(&track, &root, false)
-            .unwrap()
-            .unwrap();
-        assert_eq!(fallback.source, "sidecar_txt");
-        assert_eq!(fallback.plain, "Text");
-
-        let outside = temp.path().join("outside.flac");
-        fs::write(&outside, []).unwrap();
-        assert!(inspector.extract_lyrics(&outside, &root, false).is_err());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn rejects_sidecar_symlinks_that_escape_the_library() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("library");
-        let track = root.join("song.flac");
-        let outside = temp.path().join("secret.lrc");
-        fs::create_dir(&root).unwrap();
-        fs::write(&track, []).unwrap();
-        fs::write(&outside, "[00:00]Private").unwrap();
-        std::os::unix::fs::symlink(&outside, track.with_extension("lrc")).unwrap();
-        let inspector = PlatformMediaInspector::new(temp.path().into(), temp.path().join("db"));
-        assert_eq!(
-            inspector.extract_lyrics(&track, &root, false).unwrap(),
-            None
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn rejects_sidecars_under_a_symlinked_intermediate_directory() {
-        let temp = tempfile::tempdir().unwrap();
-        let outer = temp.path().canonicalize().unwrap();
-        let root = outer.join("music");
-        let outside = outer.join("outside");
-        fs::create_dir(&root).unwrap();
-        fs::create_dir(&outside).unwrap();
-        fs::write(outside.join("song.lrc"), "[00:01]Private").unwrap();
-        std::os::unix::fs::symlink(&outside, root.join("disc")).unwrap();
-        assert_eq!(read_sidecar(&root.join("disc/song.lrc"), &root), None);
     }
 
     #[cfg(desktop)]
@@ -722,7 +418,7 @@ mod tests {
             Some(fs::metadata(&path).unwrap().len())
         );
         let lyrics = inspector
-            .extract_lyrics(&path, temp.path(), true)
+            .extract_lyrics(&path, temp.path())
             .unwrap()
             .unwrap();
         assert_eq!(lyrics.source, "embedded");
@@ -739,26 +435,25 @@ mod tests {
         let profile = temp.path().join("profile");
         let old = profile.join("drive/old");
         let new = profile.join("drive/new");
-        let local = temp.path().join("local");
-        for dir in [&old, &new, &local] {
+        for dir in [&old, &new] {
             fs::create_dir_all(dir).unwrap();
         }
         fs::write(old.join("track"), [0; 100]).unwrap();
         for path in [
             new.join("track"),
-            local.join("hi-res.flac"),
-            local.join("copy.flac"),
+            new.join("hi-res.flac"),
+            new.join("copy.flac"),
         ] {
             fs::hard_link(old.join("track"), path).unwrap();
         }
-        fs::write(local.join("lossy.mp3"), [0; 25]).unwrap();
+        fs::write(new.join("lossy.mp3"), [0; 25]).unwrap();
         fs::write(profile.join("db.sqlite"), [0; 40]).unwrap();
         fs::write(profile.join("db.sqlite-wal"), [0; 10]).unwrap();
         fs::write(profile.join("db.sqlite-shm"), [0; 5]).unwrap();
         let inspector = PlatformMediaInspector::new(profile.clone(), profile.join("db.sqlite"));
         let info = inspector
             .storage_info(&Library {
-                folder: Some(local),
+                folder: Some(new),
                 tracks: vec![
                     Track {
                         id: "hi-res.flac".into(),
