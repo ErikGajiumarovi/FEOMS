@@ -3,7 +3,8 @@ use crate::search::search_text;
 use crate::{
     application::listening::{ListenEntry, ListeningHistory, ListeningStore, TrackPlayCounts},
     domain::{
-        AlbumPlayStat, ArtistPlayStat, DailyListeningStat, ListeningStats, Track, TrackPlayStat,
+        AlbumPlayStat, ArtistPlayStat, DailyListeningStat, ListeningStats, Track,
+        TrackListeningMetrics, TrackPlayStat,
     },
 };
 use rusqlite::{params, Connection, Row};
@@ -166,26 +167,25 @@ impl ListeningStore for DeviceDatabase {
         )
     }
 
-    fn stats(&self, days: Option<u32>, limit: u32) -> Result<ListeningStats, String> {
+    fn stats(
+        &self,
+        days: Option<u32>,
+        limit: u32,
+        include_track_metrics: bool,
+    ) -> Result<ListeningStats, String> {
         let today = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(database_error)?
             .as_secs()
             / SECONDS_PER_DAY;
-        self.personal_profile()?.stats_at(days, limit, today)
+        self.personal_profile()?
+            .stats_at(days, limit, today, include_track_metrics)
     }
 
     fn track_play_counts(&self) -> Result<TrackPlayCounts, String> {
         let profile = self.personal_profile()?;
         let connection = profile.lock()?;
-        let counts = query_rows(
-            &connection,
-            "SELECT source_key, COUNT(*), SUM(listened_ms), MAX(started_at)
-             FROM listening_sessions GROUP BY source_key",
-            [],
-            |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?, row.get(3)?))),
-        )?;
-        Ok(counts.into_iter().collect())
+        track_play_counts(&connection, 0, i64::MAX as u64)
     }
 
     fn delete_session(&self, session_id: &str) -> Result<bool, String> {
@@ -205,6 +205,21 @@ impl ListeningStore for DeviceDatabase {
     fn session_deleted(&self, session_id: &str) -> Result<bool, String> {
         self.has_deleted_listen(session_id)
     }
+}
+
+fn track_play_counts(
+    connection: &Connection,
+    start: u64,
+    end: u64,
+) -> Result<TrackPlayCounts, String> {
+    let counts = query_rows(
+        connection,
+        "SELECT source_key, COUNT(*), SUM(listened_ms), MAX(started_at)
+         FROM listening_sessions WHERE started_at BETWEEN ?1 AND ?2 GROUP BY source_key",
+        params![start, end],
+        |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?, row.get(3)?))),
+    )?;
+    Ok(counts.into_iter().collect())
 }
 
 fn filtered_history(
@@ -266,6 +281,7 @@ impl DeviceDatabase {
         days: Option<u32>,
         limit: u32,
         today: u64,
+        include_track_metrics: bool,
     ) -> Result<ListeningStats, String> {
         let mut connection = self.lock()?;
         let tx = connection.transaction().map_err(database_error)?;
@@ -393,6 +409,25 @@ impl DeviceDatabase {
             };
             expected = previous;
         }
+        let track_metrics = if include_track_metrics {
+            Some(
+                track_play_counts(&tx, start, end)?
+                    .into_iter()
+                    .map(|(key, (play_count, total_ms, last_played_at))| {
+                        (
+                            key,
+                            TrackListeningMetrics {
+                                play_count,
+                                total_ms,
+                                last_played_at,
+                            },
+                        )
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
         Ok(ListeningStats {
             period_days: days,
             total_ms,
@@ -403,6 +438,7 @@ impl DeviceDatabase {
             top_artists,
             top_albums,
             daily_activity,
+            track_metrics,
         })
     }
 }

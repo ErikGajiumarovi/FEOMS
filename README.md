@@ -54,7 +54,7 @@ During a sync, Library and Settings show the download queue with a progress bar 
 
 ### Personal data sync
 
-In **Settings → Personal data sync**, grant access and preview the connected Google account. Choose whether to import eligible data from this device. The device profile keeps the original records. The shared profile uses its own offline SQLite database and synchronizes history, favorites, playlists, playback preferences and per-device resume positions. Records belonging to other accounts stay in the device profile. On another device, select the same account to join the shared profile.
+In **Settings → Personal data sync**, grant access and preview the connected Google account. Choose whether to import eligible data from this device. The device profile keeps the original records. The shared profile uses its own offline SQLite database and synchronizes listening data, the personal album, playlists, playback preferences and per-device resume positions. Records belonging to other accounts stay in the device profile. On another device, select the same account to join the shared profile.
 
 FEOMS exchanges immutable, compressed operation packages through the account's private `appDataFolder`. The status shows pending changes and the last successful check. A completed check can still leave downloads pending if a package arrives before an earlier operation. Use **Save a copy in Drive** to publish a verified SQLite snapshot. Recovery can resend retained journal operations from the selected local replica after cloud loss.
 
@@ -68,7 +68,7 @@ Track lists show the source codec and duration. Use the **Columns** menu in the 
 
 ## Playback and device history
 
-Search the cached library by title, artist, or album, or browse by album, artist, or genre. Filter for lossless, high-resolution, or favorite tracks. Starting playback from a collection sets the order for the player. Add tracks to play next or at the end of the manual queue. Open the queue to reorder or remove them.
+Search the cached library by title, artist, or album, or browse by album, artist, or genre. Filter for lossless or high-resolution tracks. Starting playback from a collection sets the order for the player. Add tracks to play next or at the end of the manual queue. Open the queue to reorder or remove them.
 
 Use the search icon in the player dock to jump to the current track in the open list. If that list has no matching row, FEOMS opens the track's page in the library.
 
@@ -76,7 +76,9 @@ Pause, skip, or seek. Android and iOS use the device's media volume controls. Th
 
 FEOMS follows the system color scheme. In Settings, choose a ten-band equalizer preset or adjust a band by dragging its point on the frequency response plot. With a point focused, the arrow keys adjust its gain by half a decibel. The plot shows the combined equalizer response at a reference sample rate of 48 kHz. ReplayGain can use track or album normalization tags.
 
-Mark favorites to collect them in one place. Create named playlists, reorder their entries, and start playback from any available entry. Smart playlists include favorites, most played, recently played, unplayed, and high-resolution lossless tracks. On desktop, import UTF-8 M3U or M3U8 files and export playlists as M3U8. Import matches entries to the active cached library and reports unmatched entries.
+Open **Медиатека → Альбомы → Избранное** (Library → Albums → Favorites) to play the personal album. The album button on a track row or in the player adds or removes that track. Previously saved tracks appear there automatically.
+
+Create named playlists, reorder their entries, and start playback from any available entry. Smart playlists include most played, recently played, unplayed, and high-resolution lossless tracks. On desktop, import UTF-8 M3U or M3U8 files and export playlists as M3U8. Import matches entries to the active cached library and reports unmatched entries.
 
 The player dock shows embedded cover artwork. The timeline has its own row above the playback controls. Use the lyrics button to open the text, which follows playback when synced lyrics are available.
 
@@ -90,22 +92,24 @@ The player dock shows embedded cover artwork. The timeline has its own row above
 | M | Toggle mute |
 | N / P | Next or previous track |
 | S / R | Toggle shuffle or cycle repeat |
-| L or F | Toggle favorite for the current track |
+| L or F | Add or remove the current track in the personal album |
 | / | Focus library search |
 | Q | Open the queue |
 | ? / Esc | Open shortcut help or dismiss a dialog |
 
 ### Listening history and statistics
 
-History shows when each session started, which track played, how long it played, and the total listening time on this device. Pausing and resuming keep the same session. Starting the track again creates a new one. Seeking changes the playhead without adding the skipped interval. FEOMS periodically saves progress during playback and flushes it on transport changes and normal shutdown. A sudden process termination can lose progress since the last checkpoint.
+The Library shows listening totals above the track list. Expand **Динамика и рейтинги** (Activity and rankings) for daily listening and the top tracks, artists, and albums. The selected period also applies to the time, session count, and optional last-played date in the track columns. Use **Колонки** (Columns) to choose which metrics to show.
 
-History also shows listening totals, daily activity, and the top tracks, artists, and albums for a selected period. Search sessions by track, artist, or album, and delete individual sessions.
+Pausing and resuming keep the same session. Starting the track again creates a new one. Seeking changes the playhead without adding the skipped interval. FEOMS periodically saves progress during playback and flushes it on transport changes and normal shutdown. A sudden process termination can lose progress since the last checkpoint.
 
 Each installation stores its library and history in `listening.sqlite3` in the application data directory. Track metadata includes the title, artist, album, and source audio properties when available. History retains the metadata from playback, including for tracks later removed from the library. The first launch imports a legacy Drive index if one exists. The upgrade drops saved bookmarks and clears the index, history, favorites, playlist entries, and resume point for tracks from the retired local folder source. Original audio files stay on disk. FEOMS keeps listening history on the device and syncs music through Google Drive.
 
 ## Agent control
 
 MCP gives an agent access to the live player, cached library, and Google Drive operations.
+
+In FEOMS Settings, choose **Скопировать инструкцию для ИИ-агента** (Copy instructions for an AI agent), then paste the instructions into an agent running on the same device. The desktop instructions include the local helper when installed and a fallback that reads the current connection details from the app's private data directory. The mobile instructions include the current HTTP connection details. Keep FEOMS open while the agent uses it.
 
 ### Desktop over stdio
 
@@ -127,7 +131,7 @@ Google Drive authorization, uploads, and sync may need a longer MCP client timeo
 
 ### Streamable HTTP on desktop and mobile
 
-Open the agent connection panel in FEOMS and reveal the address and token. Set that MCP address and `Authorization: Bearer <token>` in your client. The app listens on `127.0.0.1`, so the client must run on the same device. Refresh the connection details after restarting FEOMS. Keep the player in the foreground on mobile.
+For a manual connection, use `mcp_url` and `token` from `agent.json` in the local app data directory on desktop or from the copied instructions on mobile. Set `Authorization: Bearer <token>` in your client. The app listens on `127.0.0.1`, so the client must run on the same device. Refresh the connection details after restarting FEOMS. Keep the player in the foreground on mobile.
 
 HTTP supports MCP `2025-11-25`, `2025-06-18`, and `2025-03-26`. Send requests to `/mcp` with `Content-Type: application/json` and `Accept: application/json, text/event-stream`. After initialization, current clients send the negotiated version in `MCP-Protocol-Version`. The server responds in JSON and acknowledges notifications with an empty `202`. Desktop stdio also supports `2024-11-05`.
 
@@ -139,9 +143,9 @@ HTTP supports MCP `2025-11-25`, `2025-06-18`, and `2025-03-26`. Send requests to
 | Playback context | `play_context`, `resume_last_playback`, `set_repeat_mode`, `set_shuffle` |
 | Audio | `get_audio_settings`, `set_volume`, `set_muted`, `set_replay_gain`, `set_equalizer` |
 | Queue | `get_queue`, `enqueue_tracks`, `remove_from_queue`, `move_queue_item`, `clear_queue`, `play_queue_item`, `play_context_index` |
-| Favorites | `get_favorites`, `set_favorite`, `toggle_favorite` |
+| Albums | `list_albums`, `get_album_tracks`, `set_album_track` |
 | Playlists | `list_playlists`, `get_playlist`, `create_playlist`, `update_playlist`, `delete_playlist`, `add_to_playlist`, `remove_from_playlist`, `reorder_playlist`, `play_playlist`, `export_playlist_m3u`, `import_playlist_m3u`, `get_smart_playlist` |
-| Library and catalog | `get_library`, `play_library_query`, `get_library_revision`, `list_albums`, `list_artists`, `list_genres`, `get_storage_info`, `is_mobile` |
+| Library and catalog | `get_library`, `play_library_query`, `get_library_revision`, `list_artists`, `list_genres`, `get_storage_info`, `is_mobile` |
 | Artwork and lyrics | `get_track_artwork`, `get_track_lyrics` |
 | Listening history and stats | `get_listening_history`, `get_listening_stats`, `delete_history_entry` |
 | Personal data sync | `get_personal_sync_status`, `preview_personal_sync`, `enable_personal_sync`, `use_local_personal_profile`, `sync_personal_data`, `backup_personal_data`, `recover_personal_data`, `list_personal_resume_devices`, `resume_from_personal_device` |
@@ -223,7 +227,8 @@ with urlopen(request) as response:
 | `get_queue` / `queue_clear` | Read the queue and context or clear the manual queue. |
 | `queue_add` / `queue_remove` / `queue_move` | Add `track_ids` at `position` (`next` or `end`), remove by `item_id` or `index`, or move an `item_id` or `from` index using `to` or `delta`. Pass `expected_revision` to reject moves based on a stale queue. |
 | `queue_play_item` / `queue_play_context_index` | Play and consume a manual queue item by `item_id`, or jump to the occurrence at a zero-based `index` in `context_tracks`. Both accept `expected_revision`. |
-| `get_favorites` / `set_favorite` / `toggle_favorite` | List favorites, set `favorite` on a `track_id`, or toggle that track. |
+| `list_albums` / `get_album_tracks` / `set_album_track` | List album keys, read ordered tracks by `id`, or set `included` for a `track_id` in `personal:favorites`. |
+| `get_favorites` / `set_favorite` / `toggle_favorite` | Compatibility commands for the same personal album. |
 | `list_playlists` / `get_playlist` | Read summaries or a playlist and its entries by `id`. |
 | `create_playlist` / `update_playlist` / `delete_playlist` | Create with `name` and optional `description`, update those fields by `id`, or delete by `id`. |
 | `add_to_playlist` / `remove_from_playlist` / `reorder_playlist` | Edit a `playlist_id`. Add `track_ids`, remove an `item_id`, or move an `item_id` or `from` index using `to` or `delta`. |

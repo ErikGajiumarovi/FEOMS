@@ -8,7 +8,6 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
-use tauri::Manager;
 use tauri::State;
 #[cfg(desktop)]
 use tauri_plugin_dialog::DialogExt;
@@ -246,13 +245,6 @@ fn pick_export_path(
         .blocking_save_file()
         .map(|file| file.into_path().map_err(|error| error.to_string()))
         .transpose()
-}
-
-// Called only after an explicit reveal in the local app window.
-#[tauri::command]
-pub fn agent_connection(app: tauri::AppHandle) -> Result<super::discovery::Discovery, String> {
-    let dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
-    super::discovery::read(&dir).map_err(|e| e.to_string())
 }
 
 #[cfg(all(test, desktop))]

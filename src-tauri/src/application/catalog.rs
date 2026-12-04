@@ -21,6 +21,8 @@ use std::{
 use uuid::Uuid;
 
 const MAX_M3U_BYTES: usize = 48 * 1024;
+const FAVORITES_ALBUM_ID: &str = "personal:favorites";
+const FAVORITES_ALBUM_TITLE: &str = "Избранное";
 
 impl Service {
     pub(crate) fn execute_agent(&self, command: Command) -> Result<Reply, String> {
@@ -55,15 +57,32 @@ impl Service {
                 )?;
                 Ok(Reply::ListeningHistory(resolve_history(&library, history)))
             }
-            Command::ListeningStats { days, limit } => {
+            Command::ListeningStats {
+                days,
+                limit,
+                include_track_metrics,
+            } => {
                 let library = self.library_snapshot()?;
                 let mut stats = self.history.stats(
                     days.map(|days| days.max(1)),
                     limit.unwrap_or(10).clamp(1, 200),
+                    include_track_metrics.unwrap_or(false),
                 )?;
                 let index = SourceIndex::new(&library);
                 for track in &mut stats.top_tracks {
                     track.available_track_id = index.available_track_id(&track.source_key);
+                }
+                if let Some(metrics) = stats.track_metrics.take() {
+                    stats.track_metrics = Some(
+                        metrics
+                            .into_iter()
+                            .filter_map(|(source_key, metrics)| {
+                                index
+                                    .available_track_id(&source_key)
+                                    .map(|id| (id, metrics))
+                            })
+                            .collect(),
+                    );
                 }
                 Ok(Reply::ListeningStats(stats))
             }
@@ -74,9 +93,9 @@ impl Service {
                 session.transport.discard_history(Some(&session_id));
                 Ok(Reply::Deleted(deleted))
             }
-            Command::SetFavorite { .. } | Command::ToggleFavorite { .. } => {
-                self.favorite_command(command)
-            }
+            Command::SetFavorite { .. }
+            | Command::ToggleFavorite { .. }
+            | Command::SetAlbumTrack { .. } => self.favorite_command(command),
             Command::GetTrackArtwork { id, include_data } => self
                 .track_artwork(&id, include_data.unwrap_or(true))
                 .map(Reply::TrackArtwork),
@@ -174,7 +193,18 @@ impl Service {
 
     fn favorite_command(&self, command: Command) -> Result<Reply, String> {
         let mut session = lock(&self.session)?;
+        let album_change = matches!(&command, Command::SetAlbumTrack { .. });
         let (id, favorite, request_id) = match command {
+            Command::SetAlbumTrack {
+                id,
+                track_id,
+                included,
+            } => {
+                if id != FAVORITES_ALBUM_ID {
+                    return Err("Состав этого альбома определяется тегами треков.".into());
+                }
+                (track_id, Some(included), None)
+            }
             Command::SetFavorite { track_id, favorite } => (track_id, Some(favorite), None),
             Command::ToggleFavorite {
                 track_id,
@@ -183,6 +213,12 @@ impl Service {
             _ => unreachable!("favorite command"),
         };
         let source_key = indexed_source_key(&session.library, &id)?;
+        if let Some(included) = favorite.filter(|_| album_change) {
+            if self.user_data.is_favorite(&source_key)? == included {
+                session.refresh_current_favorite(&source_key, included);
+                return Ok(Reply::Favorite(included));
+            }
+        }
         let added_at = if favorite != Some(false) {
             self.user_data
                 .list_favorites()?
@@ -211,7 +247,23 @@ impl Service {
             Command::GetSmartPlaylist { kind } => {
                 self.smart_playlist(library, kind).map(Reply::Tracks)
             }
-            Command::ListAlbums => Ok(Reply::Albums(albums(library))),
+            Command::ListAlbums => {
+                let tracks = self.favorite_tracks(&SourceIndex::new(library))?;
+                let personal = album_summary(
+                    FAVORITES_ALBUM_ID.into(),
+                    FAVORITES_ALBUM_TITLE.into(),
+                    None,
+                    None,
+                    &tracks,
+                );
+                let mut summaries = albums(library);
+                summaries.insert(0, personal);
+                Ok(Reply::Albums(summaries))
+            }
+            Command::GetAlbumTracks { id } => {
+                let (_, tracks) = self.album_tracks(library, &id)?;
+                Ok(Reply::Tracks(tracks.into_iter().cloned().collect()))
+            }
             Command::ListArtists => Ok(Reply::Artists(artists(library))),
             Command::ListGenres => Ok(Reply::Genres(genres(library))),
             Command::LibraryQuery {
@@ -401,12 +453,33 @@ impl Service {
     }
 
     fn favorites(&self, index: &SourceIndex<'_>) -> Result<Vec<Track>, String> {
+        Ok(self.favorite_tracks(index)?.into_iter().cloned().collect())
+    }
+
+    fn favorite_tracks<'a>(&self, index: &SourceIndex<'a>) -> Result<Vec<&'a Track>, String> {
         Ok(self
             .user_data
             .list_favorites()?
             .into_iter()
-            .filter_map(|(key, _)| index.by_key.get(&key).map(|track| (*track).clone()))
+            .filter_map(|(key, _)| index.by_key.get(&key).copied())
             .collect())
+    }
+
+    fn album_tracks<'a>(
+        &self,
+        library: &'a Library,
+        id: &str,
+    ) -> Result<(String, Vec<&'a Track>), String> {
+        if id == FAVORITES_ALBUM_ID {
+            return Ok((
+                FAVORITES_ALBUM_TITLE.into(),
+                self.favorite_tracks(&SourceIndex::new(library))?,
+            ));
+        }
+        let tracks = album_groups(library)
+            .remove(id)
+            .ok_or("Альбом не найден.")?;
+        Ok((tracks[0].album.clone().unwrap_or_default(), tracks))
     }
 
     fn smart_playlist(
@@ -490,13 +563,8 @@ impl Service {
                     .collect(),
             ),
             PlaybackContextKind::Album => {
-                let key = selector()?;
-                let albums = album_groups(library);
-                let tracks = albums.get(key).ok_or("Альбом не найден.")?;
-                (
-                    tracks[0].album.clone().unwrap_or_default(),
-                    track_ids_for(tracks.iter().copied()),
-                )
+                let (title, tracks) = self.album_tracks(library, selector()?)?;
+                (title, track_ids_for(tracks))
             }
             PlaybackContextKind::Artist => {
                 let needle = search_text(selector()?.trim());
@@ -1061,25 +1129,41 @@ fn total_duration<'a>(tracks: impl IntoIterator<Item = &'a Track>) -> f64 {
         .sum()
 }
 
+fn album_summary(
+    key: String,
+    title: String,
+    artist: Option<String>,
+    year: Option<u32>,
+    tracks: &[&Track],
+) -> AlbumSummary {
+    AlbumSummary {
+        key,
+        title,
+        artist,
+        year,
+        track_count: tracks.len(),
+        total_duration_secs: total_duration(tracks.iter().copied()),
+        cover_track_id: tracks
+            .iter()
+            .find(|track| track.has_artwork)
+            .map(|track| track.id.clone()),
+        lossless: !tracks.is_empty() && tracks.iter().all(|track| track.is_lossless()),
+        hi_res: !tracks.is_empty() && tracks.iter().all(|track| track.is_hi_res()),
+    }
+}
+
 fn albums(library: &Library) -> Vec<AlbumSummary> {
     let mut albums: Vec<_> = album_groups(library)
         .into_iter()
         .map(|(key, tracks)| {
             let first = tracks[0];
-            AlbumSummary {
+            album_summary(
                 key,
-                title: first.album.clone().unwrap_or_default(),
-                artist: album_artist(first).map(str::to_owned),
-                year: tracks.iter().find_map(|track| track.year),
-                track_count: tracks.len(),
-                total_duration_secs: total_duration(tracks.iter().copied()),
-                cover_track_id: tracks
-                    .iter()
-                    .find(|track| track.has_artwork)
-                    .map(|track| track.id.clone()),
-                lossless: tracks.iter().all(|track| track.is_lossless()),
-                hi_res: tracks.iter().all(|track| track.is_hi_res()),
-            }
+                first.album.clone().unwrap_or_default(),
+                album_artist(first).map(str::to_owned),
+                tracks.iter().find_map(|track| track.year),
+                &tracks,
+            )
         })
         .collect();
     albums.sort_by_cached_key(|album| {
@@ -1961,7 +2045,11 @@ mod tests {
         let history = app.call(json!({"op":"listening_history"}));
         assert_eq!(history["entries"][0]["available_track_id"], "01.flac");
         assert!(history["entries"][1].get("available_track_id").is_none());
-        let stats = app.call(json!({"op":"listening_stats"}));
+        let stats = app.call(json!({"op":"listening_stats","include_track_metrics":true}));
+        let metrics = stats["track_metrics"].as_object().unwrap();
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics["01.flac"]["play_count"], 1);
+        assert_eq!(metrics["01.flac"]["last_played_at"], 200);
         let top = stats["top_tracks"].as_array().unwrap();
         assert_eq!(top.len(), 2);
         assert_eq!(

@@ -721,7 +721,7 @@ fn stats_count_source_keys_use_utc_days_and_track_a_streak() {
         .unwrap();
     db.checkpoint("b1", "local:b", &b, 18 * day, 800).unwrap();
 
-    let stats = db.stats_at(Some(3), 1, 19).unwrap();
+    let stats = db.stats_at(Some(3), 1, 19, true).unwrap();
     assert_eq!(stats.period_days, Some(3));
     assert_eq!(
         (
@@ -740,18 +740,31 @@ fn stats_count_source_keys_use_utc_days_and_track_a_streak() {
     assert_eq!(stats.top_artists[0].artist, "Lead");
     assert_eq!(stats.top_albums[0].artist.as_deref(), Some("Band"));
     assert_eq!(stats.top_albums[0].play_count, 3);
+    let metrics = stats.track_metrics.as_ref().unwrap();
+    assert_eq!(metrics.len(), 2);
+    assert_eq!(metrics["drive:a"].play_count, 2);
+    assert_eq!(metrics["drive:a"].last_played_at, 18 * day - 1);
+    assert_eq!(metrics["local:b"].total_ms, 800);
+    assert!(!metrics.contains_key("local:c"));
     let daily: Vec<_> = stats
         .daily_activity
         .iter()
         .map(|row| (row.date.as_str(), row.sessions, row.total_ms))
         .collect();
     assert_eq!(daily, [("1970-01-18", 2, 1200), ("1970-01-19", 1, 800)]);
-    assert_eq!(db.stats_at(Some(1), 1, 19).unwrap().streak_days, 2);
-    assert_eq!(db.stats_at(None, 1, 18).unwrap().streak_days, 2);
-    assert_eq!(db.stats_at(None, 1, 20).unwrap().streak_days, 0);
-    assert_eq!(db.stats(None, 20).unwrap().total_sessions, 4);
-    assert_eq!(db.stats_at(Some(0), 20, 19).unwrap().total_sessions, 0);
-    assert!(db.stats_at(None, 0, 19).unwrap().top_tracks.is_empty());
+    assert_eq!(db.stats_at(Some(1), 1, 19, false).unwrap().streak_days, 2);
+    assert_eq!(db.stats_at(None, 1, 18, false).unwrap().streak_days, 2);
+    assert_eq!(db.stats_at(None, 1, 20, false).unwrap().streak_days, 0);
+    assert_eq!(db.stats(None, 20, false).unwrap().total_sessions, 4);
+    assert_eq!(
+        db.stats_at(Some(0), 20, 19, false).unwrap().total_sessions,
+        0
+    );
+    assert!(db
+        .stats_at(None, 0, 19, false)
+        .unwrap()
+        .top_tracks
+        .is_empty());
     assert_eq!(
         db.track_play_counts().unwrap()["drive:a"],
         (2, 1200, 18 * day - 1)
@@ -768,5 +781,8 @@ fn stats_count_source_keys_use_utc_days_and_track_a_streak() {
     }
     assert!(db.track_play_counts().unwrap().is_empty());
     assert_eq!(db.history(0, 1).unwrap(), ListeningHistory::default());
-    assert_eq!(db.stats_at(None, 10, 19).unwrap(), Default::default());
+    assert_eq!(
+        db.stats_at(None, 10, 19, false).unwrap(),
+        Default::default()
+    );
 }

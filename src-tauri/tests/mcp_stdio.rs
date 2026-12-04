@@ -54,7 +54,7 @@ fn stdio_advertises_every_tool_and_resource_with_the_app_closed() {
             add_to_playlist check_drive_changes
             clear_queue connect_google_drive create_playlist
             delete_history_entry delete_playlist disconnect_google_drive enqueue_tracks
-            ensure_feoms_drive_folder export_playlist_m3u get_audio_settings get_drive_downloads
+            ensure_feoms_drive_folder export_playlist_m3u get_album_tracks get_audio_settings get_drive_downloads
             get_drive_status get_favorites get_library get_library_revision get_listening_history
             get_listening_stats get_playback_state get_playlist get_queue get_smart_playlist
             get_storage_info get_track_artwork get_track_lyrics import_playlist_m3u is_mobile
@@ -62,7 +62,7 @@ fn stdio_advertises_every_tool_and_resource_with_the_app_closed() {
             move_queue_item next_track pause_playback play_context play_context_index
             play_library_query play_playlist play_queue_item play_track
             previous_track remove_from_playlist remove_from_queue reorder_playlist
-            resume_last_playback resume_playback seek_playback set_equalizer set_favorite
+            resume_last_playback resume_playback seek_playback set_album_track set_equalizer set_favorite
             set_muted set_repeat_mode set_replay_gain set_shuffle
             set_volume stop_playback sync_drive toggle_favorite update_playlist
             upload_tracks_to_drive backup_personal_data get_personal_sync_status preview_personal_sync

@@ -16,7 +16,6 @@
           <button type="button" data-view="library" aria-controls="library-panel" aria-current="page">Медиатека</button>
           <button type="button" data-view="playlists" aria-controls="playlists-panel">Плейлисты</button>
           <button type="button" data-view="queue" aria-controls="queue-panel">Очередь <span class="nav-count" id="queue-count" hidden></span></button>
-          <button type="button" data-view="history" aria-controls="history-panel">История</button>
           <button type="button" data-view="settings" aria-controls="settings-panel" aria-label="Источники и настройки">Настройки</button>
         </nav>
         <div class="topbar-tools">
@@ -56,6 +55,26 @@
             <button class="pill" type="button" data-library-view="genres" aria-controls="library-collection">Жанры</button>
             <button class="pill" type="button" data-library-view="smart" aria-controls="library-collection">Подборки</button>
           </nav>
+          <section class="listening-overview" aria-labelledby="listening-heading">
+            <div class="listening-heading">
+              <h2 id="listening-heading">Статистика прослушиваний</h2>
+              <label class="sr-only" for="listening-period">Период статистики</label>
+              <select class="select" id="listening-period">
+                <option value="">Всё время</option><option value="7">7 дней</option><option value="30">30 дней</option><option value="90">90 дней</option>
+              </select>
+            </div>
+            <dl class="metrics" id="listening-totals">
+              <div><dt>Прослушано</dt><dd id="listening-total">—</dd></div>
+              <div><dt>Прослушивания</dt><dd id="listening-sessions">—</dd></div>
+              <div><dt>Уникальные треки</dt><dd id="listening-unique">—</dd></div>
+              <div><dt>Дней подряд</dt><dd id="listening-streak">—</dd></div>
+            </dl>
+            <p class="muted" id="listening-status" role="status" hidden></p>
+            <details class="listening-details" id="listening-details">
+              <summary>Динамика и рейтинги</summary>
+              <div id="listening-stats"></div>
+            </details>
+          </section>
           <div id="library-tracks">
             <label class="search">
               <span class="icon icon-search" aria-hidden="true"></span>
@@ -65,7 +84,6 @@
             <div class="library-tools">
               <div class="chips" id="library-filters" role="group" aria-label="Фильтр треков">
                 <button class="pill" type="button" data-filter="all" aria-pressed="true">Все</button>
-                <button class="pill" type="button" data-filter="favorites" aria-pressed="false">♥ Избранное</button>
                 <button class="pill" type="button" data-filter="lossless" aria-pressed="false">Lossless</button>
                 <button class="pill" type="button" data-filter="hires" aria-pressed="false">Hi-Res</button>
               </div>
@@ -132,45 +150,6 @@
           <div id="queue-upcoming"></div>
         </section>
 
-        <section class="page" id="history-panel" aria-labelledby="history-heading" hidden>
-          <h1 class="sr-only" id="history-heading" tabindex="-1">История</h1>
-          <div class="section-heading">
-            <h2>Статистика прослушиваний</h2>
-            <label class="sr-only" for="history-period">Период статистики</label>
-            <select class="select" id="history-period">
-              <option value="7">7 дней</option><option value="30">30 дней</option><option value="">Всё время</option>
-            </select>
-          </div>
-          <dl class="metrics" id="history-totals" hidden>
-            <div><dt>Прослушано</dt><dd id="history-total"></dd></div>
-            <div><dt>Прослушивания</dt><dd id="history-sessions"></dd></div>
-            <div><dt>Уникальные треки</dt><dd id="history-unique"></dd></div>
-            <div><dt>Дней подряд</dt><dd id="history-streak"></dd></div>
-          </dl>
-          <div id="history-stats"></div>
-          <div class="section-heading">
-            <h2>Прослушивания</h2>
-          </div>
-          <div class="page-actions history-tools">
-            <label class="search">
-              <span class="icon icon-search" aria-hidden="true"></span>
-              <span class="sr-only">Поиск по истории</span>
-              <input type="search" id="history-search" placeholder="Трек, исполнитель или альбом" autocomplete="off">
-            </label>
-          </div>
-          <div class="history-status" id="history-status" hidden>
-            <p id="history-message" role="status"></p>
-            <button class="button button-quiet" id="history-retry" type="button" hidden>Повторить</button>
-          </div>
-          <div class="track-grid column-labels" id="history-columns" aria-hidden="true" hidden></div>
-          <ul class="tracks" id="history-list" aria-label="Недавние прослушивания" role="list" hidden></ul>
-          <nav class="pagination" id="history-pages" aria-label="Страницы истории" hidden>
-            <button class="button button-quiet" id="history-previous" type="button">Назад</button>
-            <span id="history-page" role="status"></span>
-            <button class="button button-quiet" id="history-next" type="button">Далее</button>
-          </nav>
-        </section>
-
         <section class="page settings" id="settings-panel" aria-labelledby="settings-heading" hidden>
           <h1 class="sr-only" id="settings-heading" tabindex="-1">Настройки</h1>
         <div class="drive-card">
@@ -193,7 +172,7 @@
           <details id="personal-sync-options" hidden>
             <summary>Синхронизация личных данных</summary>
             <div class="source-option-content">
-              <p class="option-caption">История, избранное и плейлисты доступны на устройствах с одним аккаунтом Google Drive.</p>
+              <p class="option-caption">Статистика прослушиваний, альбом «Избранное» и плейлисты доступны на устройствах с одним аккаунтом Google Drive.</p>
               <p class="source-status" id="personal-sync-status" role="status"></p>
               <p class="option-caption" id="personal-sync-preview" hidden></p>
               <div class="source-actions">
@@ -210,18 +189,10 @@
               <div class="source-actions" id="personal-sync-devices" hidden></div>
             </div>
           </details>
-          <details id="agent-options" hidden>
-            <summary>Подключить ИИ-агента</summary>
-            <div class="source-option-content">
-              <p class="option-caption">Для агента на этом устройстве. Подключение работает, пока FEOMS открыт на экране.</p>
-              <button class="button button-quiet" id="agent-reveal" type="button" aria-controls="agent-connection" aria-expanded="false">Показать адрес и токен</button>
-              <p class="source-status" id="agent-status" role="status" hidden></p>
-              <dl class="connection" id="agent-connection" hidden>
-                <div><dt>Адрес MCP</dt><dd><code id="agent-url"></code></dd></div>
-                <div><dt>Токен Bearer</dt><dd><code id="agent-token"></code></dd></div>
-              </dl>
-            </div>
-          </details>
+          <div class="agent-setup" id="agent-options" hidden>
+            <button class="button button-quiet" id="agent-copy" type="button">Скопировать инструкцию для ИИ-агента</button>
+            <p class="source-status" id="agent-status" role="status"></p>
+          </div>
         </div>
 
           <section class="settings-card" aria-labelledby="sound-heading">
@@ -306,7 +277,9 @@
         </div>
         <div class="dock-utilities">
           <div class="dock-actions" role="group" aria-label="Действия с треком">
-            <button class="icon-button heart" type="button" data-current-favorite aria-pressed="false" aria-label="В избранное">♡</button>
+            <button class="icon-button" type="button" id="current-album-track" aria-pressed="false" aria-label="Добавить в альбом «Избранное»" disabled>
+              <span class="icon icon-album" aria-hidden="true"></span>
+            </button>
             <button class="icon-button track-lookup" id="track-lookup" type="button" aria-label="Найти текущий трек" title="Найти текущий трек" disabled>
               <span class="icon icon-search" aria-hidden="true"></span>
             </button>
@@ -358,7 +331,7 @@
         <div data-app-volume hidden><dt><kbd>M</kbd></dt><dd>Включить или выключить звук</dd></div>
         <div><dt><kbd>N</kbd> <kbd>P</kbd></dt><dd>Следующий или предыдущий трек</dd></div>
         <div><dt><kbd>S</kbd> <kbd>R</kbd></dt><dd>Перемешивание или повтор</dd></div>
-        <div><dt><kbd>L</kbd> / <kbd>F</kbd></dt><dd>Добавить в избранное или убрать</dd></div>
+        <div><dt><kbd>L</kbd> / <kbd>F</kbd></dt><dd>Добавить в альбом «Избранное» или убрать</dd></div>
         <div><dt><kbd>/</kbd> <kbd>Q</kbd></dt><dd>Поиск по медиатеке или очередь</dd></div>
         <div><dt><kbd>?</kbd> <kbd>Esc</kbd></dt><dd>Открыть подсказку или закрыть окно</dd></div>
       </dl>

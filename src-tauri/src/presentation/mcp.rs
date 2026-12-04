@@ -222,14 +222,19 @@ const TOOLS: &[Tool] = &[
     tool("get_smart_playlist", "get_smart_playlist", "Read tracks in an automatically generated collection.", &[
         ("kind", Enum(&["favorites", "most_played", "recently_played", "unplayed", "hi_res_lossless"]), true),
     ], ReadLocal),
-    tool("list_albums", "list_albums", "List albums in the active library with album keys and source quality summaries.", &[], ReadLocal),
+    tool("list_albums", "list_albums", "List albums in the active library with album keys and source quality summaries, including the personal album Избранное.", &[], ReadLocal),
+    tool("get_album_tracks", "get_album_tracks", "Read an album's tracks in playback order by key from list_albums.", &[("id", Text, true)], ReadLocal),
+    tool("set_album_track", "set_album_track", "Add or remove a track in the personal album Избранное (personal:favorites). Set included to the desired membership.", &[
+        ("id", Text, true), ("track_id", Text, true), ("included", Boolean, true),
+    ], Local),
     tool("list_artists", "list_artists", "List artists in the active library with track and album counts.", &[], ReadLocal),
     tool("list_genres", "list_genres", "List tagged genres in the active library with track counts.", &[], ReadLocal),
     tool("get_listening_history", "listening_history", "Read this device's listening totals and recent sessions with their track metadata. Filter by title, artist or album. Newest first, default page size 50.", &[
         ("query", Text, false), ("offset", INDEX, false), ("limit", PAGE_SIZE, false),
     ], ReadLocal),
-    tool("get_listening_stats", "listening_stats", "Read listening totals, top tracks, artists and albums, and daily activity. Omit days for all time. Limit defaults to 10 per top list.", &[
+    tool("get_listening_stats", "listening_stats", "Read listening totals, top tracks, artists and albums, and daily activity. Omit days for all time. Limit defaults to 10 per top list. Set include_track_metrics for counts, time and last start keyed by active library track ID. An absent ID has no plays in the period.", &[
         ("days", Integer { min: 1, max: 3650 }, false), ("limit", Integer { min: 1, max: 100 }, false),
+        ("include_track_metrics", Boolean, false),
     ], ReadLocal),
     tool("delete_history_entry", "delete_history_entry", "Delete one listening session from the active profile. In a shared profile, this deletion syncs to other devices.", &[("session_id", Text, true)], Local),
     tool("get_library", "library_query", "Read cached tracks with source audio metadata. Filter and sort the matches, and page the results. Set around_track_id to read the page containing that track if it matches the filters. Default page size is 50.", &[

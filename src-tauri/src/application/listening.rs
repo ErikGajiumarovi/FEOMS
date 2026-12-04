@@ -46,9 +46,15 @@ pub trait ListeningStore: Send + Sync {
         self.history(offset, limit)
     }
 
-    fn stats(&self, days: Option<u32>, _limit: u32) -> Result<ListeningStats, String> {
+    fn stats(
+        &self,
+        days: Option<u32>,
+        _limit: u32,
+        include_track_metrics: bool,
+    ) -> Result<ListeningStats, String> {
         Ok(ListeningStats {
             period_days: days,
+            track_metrics: include_track_metrics.then(Default::default),
             ..ListeningStats::default()
         })
     }

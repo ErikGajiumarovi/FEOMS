@@ -213,6 +213,14 @@ pub enum Command {
         kind: SmartPlaylistKind,
     },
     ListAlbums,
+    GetAlbumTracks {
+        id: String,
+    },
+    SetAlbumTrack {
+        id: String,
+        track_id: String,
+        included: bool,
+    },
     ListArtists,
     ListGenres,
     LibraryQuery {
@@ -260,6 +268,7 @@ pub enum Command {
     ListeningStats {
         days: Option<u32>,
         limit: Option<u32>,
+        include_track_metrics: Option<bool>,
     },
     DeleteHistoryEntry {
         session_id: String,

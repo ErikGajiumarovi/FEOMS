@@ -938,13 +938,14 @@ fn plays_downloaded_mp3_and_high_rate_flac_after_offline_restart() {
         remote.endpoint = format!("http://{}/drive/v3", address);
         let database = DeviceDatabase::open(profile.path()).unwrap();
         Arc::new(
-            Service::with_history(
+            Service::with_stores(
                 Box::new(database.clone()),
                 Box::new(AudioEngine::new()),
                 Some(Drive {
                     auth: auth.clone(),
                     remote: Box::new(remote),
                 }),
+                Arc::new(database.clone()),
                 Arc::new(database),
             )
             .unwrap(),
@@ -1005,6 +1006,16 @@ fn plays_downloaded_mp3_and_high_rate_flac_after_offline_restart() {
         );
         thread::sleep(Duration::from_millis(25));
     };
+    let album_id = "personal:favorites";
+    for track in &saved.tracks {
+        online
+            .execute(Command::SetAlbumTrack {
+                id: album_id.into(),
+                track_id: track.id.clone(),
+                included: true,
+            })
+            .unwrap();
+    }
     background.shutdown(Duration::from_secs(2));
     drop(background);
     drop(online);
@@ -1016,6 +1027,15 @@ fn plays_downloaded_mp3_and_high_rate_flac_after_offline_restart() {
         panic!("offline startup did not load a library")
     };
     assert_eq!(library.tracks, saved.tracks);
+    let AppReply::Tracks(album_tracks) = offline
+        .execute(Command::GetAlbumTracks {
+            id: album_id.into(),
+        })
+        .unwrap()
+    else {
+        panic!("offline startup did not load album tracks")
+    };
+    assert_eq!(album_tracks.len(), 2);
     let mut monitor = offline.start_playback_monitor(|_| |_| {}).unwrap();
     let agent = agent::start(offline.clone(), profile.path()).unwrap();
     let discovery: Value =
@@ -1059,15 +1079,19 @@ fn plays_downloaded_mp3_and_high_rate_flac_after_offline_restart() {
         assert_eq!(track.title, format!("Offline.{codec}"));
         assert_eq!(track.sample_rate_hz, Some(sample_rate));
         let AppReply::Playback(playing) = offline
-            .execute(Command::Play {
-                id: track.id.clone(),
-                expected_source_key: None,
+            .execute(Command::PlayContext {
+                kind: crate::domain::PlaybackContextKind::Album,
+                id: Some(album_id.into()),
+                name: None,
+                track_ids: None,
+                start_track_id: Some(track.id.clone()),
             })
             .unwrap()
         else {
             panic!("play did not return playback state")
         };
         assert_eq!(playing.phase, Phase::Playing);
+        assert_eq!(playing.context_name.as_deref(), Some("Избранное"));
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while agent_command("state")["position_secs"].as_f64().unwrap() < 0.18 {
             assert!(

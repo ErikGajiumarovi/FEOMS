@@ -377,6 +377,13 @@ pub struct DailyListeningStat {
     pub total_ms: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TrackListeningMetrics {
+    pub play_count: u64,
+    pub total_ms: u64,
+    pub last_played_at: u64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ListeningStats {
     pub period_days: Option<u32>,
@@ -388,6 +395,8 @@ pub struct ListeningStats {
     pub top_artists: Vec<ArtistPlayStat>,
     pub top_albums: Vec<AlbumPlayStat>,
     pub daily_activity: Vec<DailyListeningStat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_metrics: Option<std::collections::BTreeMap<String, TrackListeningMetrics>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

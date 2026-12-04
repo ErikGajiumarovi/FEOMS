@@ -971,13 +971,34 @@ mod tests {
             app.tool("get_smart_playlist", json!({"kind":"favorites"}))["value"],
             favorites
         );
+        let albums = app.tool("list_albums", json!({}));
+        let personal = &albums["value"][0];
+        assert_eq!(personal["title"], "Избранное");
+        assert_eq!(personal["track_count"], 1);
+        assert_eq!(albums["value"][1]["title"], "Ёлки Café");
+        let album = json!({"id":personal["key"]});
         assert_eq!(
-            app.tool("toggle_favorite", json!({"track_id":THIRD}))["value"],
-            false
+            app.tool("get_album_tracks", album.clone())["value"],
+            favorites
+        );
+        assert_eq!(app.command("get_album_tracks", album), favorites);
+        let playing = app.tool("play_context", json!({"kind":"album","id":personal["key"]}));
+        assert_eq!(playing["context_name"], "Избранное");
+        assert_eq!(
+            app.command("get_queue", json!({}))["context_tracks"],
+            json!([THIRD])
         );
         assert_eq!(
-            app.tool("list_albums", json!({}))["value"][0]["title"],
-            "Ёлки Café"
+            app.tool(
+                "set_album_track",
+                json!({"id":personal["key"],"track_id":THIRD,"included":false})
+            )["value"],
+            false
+        );
+        assert_eq!(app.command("state", json!({}))["is_favorite"], false);
+        assert_eq!(
+            app.tool("list_albums", json!({}))["value"][0]["track_count"],
+            0
         );
         assert_eq!(
             app.tool("list_artists", json!({}))["value"]
@@ -1021,15 +1042,20 @@ mod tests {
 
     #[test]
     fn mcp_history_filters_and_mutations_use_the_device_history() {
+        use sha2::{Digest, Sha256};
+
         let app = McpFixture::new();
         let library = app.command("library", json!({}));
+        let folder = std::path::Path::new(library["folder"].as_str().unwrap());
+        let source_hash = hex::encode(Sha256::digest(folder.as_os_str().as_encoded_bytes()));
         for (id, milliseconds, track) in [
             ("first", 1000, &library["tracks"][0]),
             ("second", 2000, &library["tracks"][1]),
         ] {
             let track: Track = serde_json::from_value(track.clone()).unwrap();
+            let source_key = format!("local:{source_hash}/{}", track.id);
             app.db
-                .checkpoint(id, &track.id, &track, 1_700_000_000, milliseconds)
+                .checkpoint(id, &source_key, &track, 1_700_000_000, milliseconds)
                 .unwrap();
         }
         let history = app.tool(
@@ -1042,6 +1068,15 @@ mod tests {
         assert_eq!(stats["total_ms"], 3000);
         assert_eq!(stats["total_sessions"], 2);
         assert_eq!(stats, app.tool("get_listening_stats", json!({})));
+        assert!(stats.get("track_metrics").is_none());
+        let metrics = json!({"include_track_metrics":true,"limit":1});
+        let expanded = app.tool("get_listening_stats", metrics.clone());
+        assert_eq!(expanded, app.command("listening_stats", metrics));
+        assert_eq!(expanded["track_metrics"].as_object().unwrap().len(), 2);
+        assert_eq!(
+            expanded["track_metrics"][library["tracks"][1]["id"].as_str().unwrap()]["total_ms"],
+            2000
+        );
         assert_eq!(
             app.tool("get_listening_stats", json!({"days":7,"limit":1}))["period_days"],
             7

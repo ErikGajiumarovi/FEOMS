@@ -28,6 +28,7 @@ pub fn run() {
     let builder = builder.plugin(tauri_plugin_drive_native::init());
     builder
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
             let dir = app.path().app_local_data_dir()?;
             let Some(lock) = infrastructure::local_files::instance_lock(&dir)? else {
@@ -91,7 +92,7 @@ pub fn run() {
             desktop::choose_audio_files,
             desktop::pick_m3u_file,
             desktop::save_playlist_m3u,
-            desktop::agent_connection,
+            presentation::agent_setup::copy_agent_setup,
             desktop::execute
         ])
         .build(tauri::generate_context!())

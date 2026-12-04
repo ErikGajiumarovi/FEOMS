@@ -23,11 +23,8 @@ const ui = {
   driveConfirmCaption: document.getElementById("drive-confirm-caption"),
   driveConfirm: document.getElementById("drive-confirm"),
   agentOptions: document.getElementById("agent-options"),
-  agentReveal: document.getElementById("agent-reveal"),
+  agentCopy: document.getElementById("agent-copy"),
   agentStatus: document.getElementById("agent-status"),
-  agentConnection: document.getElementById("agent-connection"),
-  agentUrl: document.getElementById("agent-url"),
-  agentToken: document.getElementById("agent-token"),
   folder: document.getElementById("folder"),
   main: document.getElementById("main"),
   sourceOptions: document.getElementById("source-options"),
@@ -62,17 +59,9 @@ const ui = {
   previous: document.getElementById("previous"),
   next: document.getElementById("next"),
   playbackError: document.getElementById("playback-error"),
-  historyTotals: document.getElementById("history-totals"),
-  historyTotal: document.getElementById("history-total"),
-  historySessions: document.getElementById("history-sessions"),
-  historyStatus: document.getElementById("history-status"),
-  historyMessage: document.getElementById("history-message"),
-  historyRetry: document.getElementById("history-retry"),
-  historyList: document.getElementById("history-list"),
-  historyPages: document.getElementById("history-pages"),
-  historyPage: document.getElementById("history-page"),
-  historyPrevious: document.getElementById("history-previous"),
-  historyNext: document.getElementById("history-next"),
+  listeningTotals: document.getElementById("listening-totals"),
+  listeningTotal: document.getElementById("listening-total"),
+  listeningSessions: document.getElementById("listening-sessions"),
   announcement: document.getElementById("announcement"),
   playbackAnnouncement: document.getElementById("playback-announcement"),
 };
@@ -82,10 +71,9 @@ let mobilePlatform = null;
 const connected = typeof tauri?.invoke === "function";
 const number = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 3 });
 const plural = new Intl.PluralRules("ru-RU");
-const historyDate = new Intl.DateTimeFormat("ru-RU", {
+const personalDate = new Intl.DateTimeFormat("ru-RU", {
   day: "numeric", month: "short", hour: "2-digit", minute: "2-digit",
 });
-const historyPageSize = 20;
 const views = new Map([...ui.navigation.querySelectorAll("[data-view]")].map((button) => [
   button.dataset.view,
   { button, panel: document.getElementById(button.getAttribute("aria-controls")) },
@@ -118,11 +106,6 @@ let library = null;
 let libraryRevision = null;
 let view = "library";
 let visibleTracks = 0;
-let history = null;
-let historyOffset = 0;
-let historyRequest = 0;
-let historyPending = false;
-let historyError = "";
 let playback = null;
 let tracksById = new Map();
 let libraryReadError = "";
@@ -154,8 +137,6 @@ let folderRequest = 0;
 let folderLoading = false;
 let folderError = "";
 let confirmingFolder = false;
-let agentRequest = 0;
-let agentRequested = false;
 
 function text(element, value) {
   if (element.textContent !== value) element.textContent = value;
@@ -285,11 +266,6 @@ function handleFallbackDialogKey(event) {
 
 function selectView(next) {
   if (next === view || !views.has(next)) return;
-  if (view === "settings") hideAgentConnection();
-  if (view === "history") {
-    historyRequest += 1;
-    historyPending = false;
-  }
   view = next;
   if (view === "queue") queueContextLimit = trackPageSize;
   for (const [name, { button, panel }] of views) {
@@ -315,90 +291,6 @@ function listeningTotal(ms) {
   if (hours) return `${number.format(hours)} ч ${minutes} мин`;
   if (minutes) return `${minutes} мин ${seconds % 60} с`;
   return `${seconds} с`;
-}
-
-function historyRow(entry) {
-  const current = tracksById.get(entry.available_track_id);
-  const track = current ?? entry.track;
-  const session = element("span", "history-session");
-  const date = new Date(entry.started_at * 1000);
-  if (Number.isFinite(date.getTime())) {
-    const started = element("time", "history-date", historyDate.format(date));
-    started.dateTime = date.toISOString();
-    started.title = date.toLocaleString("ru-RU");
-    session.append(started);
-  }
-  const time = element("span", "history-duration", formatTime(entry.listened_ms / 1000));
-  time.setAttribute("aria-label", `Прослушано ${time.textContent}`);
-  time.title = "Время прослушивания";
-  session.append(time);
-  const remove = action(`Удалить прослушивание «${entry.track.title}»`, () =>
-    deleteHistoryEntry(entry.session_id), { glyph: "×", key: `${entry.session_id}:remove` });
-  const play = current ? (id) => playCommand("play", { id, expected_source_key: entry.source_key }) : null;
-  return makeRow(track, play, { key: entry.session_id, extra: [session, remove] });
-}
-
-function renderHistory() {
-  const page = history?.offset === historyOffset && history.query === historyQuery ? history : null;
-  const entries = page?.entries ?? [];
-  const total = page?.total_sessions ?? 0;
-  const status = historyError || (!page ? "Загружаем историю…" : total === 0
-    ? historyQuery ? "По этому запросу ничего не найдено." : "Здесь появятся ваши прослушивания."
-    : "");
-  optionalText(ui.historyMessage, status);
-  ui.historyStatus.hidden = !status;
-  ui.historyRetry.hidden = !historyError || !connected;
-  disabled(ui.historyRetry, historyPending);
-  ui.historyList.hidden = entries.length === 0;
-  const headings = byId("history-columns");
-  headings.hidden = ui.historyList.hidden;
-  renderSnapshot(headings, trackColumnKey, trackColumnHeadings);
-  renderTrackSnapshot(ui.historyList, [libraryGeneration, entries], () => entries.map(historyRow));
-  const pages = Math.ceil(total / historyPageSize);
-  ui.historyPages.hidden = pages <= 1;
-  if (pages > 1) {
-    text(ui.historyPage, `${Math.floor(historyOffset / historyPageSize) + 1} / ${pages}`);
-    disabled(ui.historyPrevious, historyOffset === 0);
-    disabled(ui.historyNext, historyOffset + historyPageSize >= total);
-  }
-}
-
-async function loadHistory(offset) {
-  const current = ++historyRequest;
-  const query = historyQuery;
-  historyOffset = offset;
-  historyPending = true;
-  renderHistory();
-  try {
-    const result = await request("listening_history", { offset, limit: historyPageSize, query });
-    if (current !== historyRequest) return;
-    if (offset > 0 && offset >= result.total_sessions) {
-      const lastPage = Math.max(0, Math.ceil(result.total_sessions / historyPageSize) - 1);
-      return loadHistory(lastPage * historyPageSize);
-    }
-    historyError = "";
-    history = { ...result, offset, query };
-  } catch (failure) {
-    if (current !== historyRequest) return;
-    historyError = errorMessage("Не удалось загрузить историю.", failure);
-  } finally {
-    if (current === historyRequest) {
-      historyPending = false;
-      renderHistory();
-      renderControls();
-    }
-  }
-}
-
-function pollHistory() {
-  if (view !== "history" || document.hidden || historyPending || historyWriting) return;
-  if (!connected) {
-    historyError = "Откройте приложение FEOMS, чтобы просмотреть историю.";
-    renderHistory();
-    return;
-  }
-  loadHistory(historyOffset);
-  refreshStats();
 }
 
 function request(op, fields) {
@@ -812,34 +704,17 @@ async function loadDriveFolders() {
   }
 }
 
-function hideAgentConnection() {
-  agentRequest += 1;
-  agentRequested = false;
-  text(ui.agentReveal, "Показать адрес и токен");
-  ui.agentReveal.setAttribute("aria-expanded", "false");
-  optionalText(ui.agentStatus, "");
-  ui.agentConnection.hidden = true;
-  text(ui.agentUrl, "");
-  text(ui.agentToken, "");
-}
-
-async function revealAgentConnection() {
-  const current = ++agentRequest;
-  agentRequested = true;
-  text(ui.agentReveal, "Скрыть адрес и токен");
-  optionalText(ui.agentStatus, "Получаем адрес подключения…");
+async function copyAgentSetup() {
+  if (!connected || ui.agentCopy.disabled) return;
+  ui.agentCopy.disabled = true;
+  optionalText(ui.agentStatus, "Копируем инструкцию…");
   try {
-    const { mcp_url, token } = await tauri.invoke("agent_connection");
-    if (current !== agentRequest || !ui.agentOptions.open || document.hidden) return;
-    text(ui.agentUrl, mcp_url);
-    text(ui.agentToken, token);
-    ui.agentConnection.hidden = false;
-    ui.agentReveal.setAttribute("aria-expanded", "true");
-    optionalText(ui.agentStatus, "");
-  } catch {
-    if (current !== agentRequest || !ui.agentOptions.open || document.hidden) return;
-    hideAgentConnection();
-    optionalText(ui.agentStatus, "Адрес подключения сейчас недоступен.");
+    await tauri.invoke("copy_agent_setup");
+    optionalText(ui.agentStatus, "Скопировано. Вставьте инструкцию в чат агента на этом устройстве.");
+  } catch (failure) {
+    optionalText(ui.agentStatus, errorMessage("Не удалось скопировать инструкцию.", failure));
+  } finally {
+    ui.agentCopy.disabled = false;
   }
 }
 
@@ -871,10 +746,12 @@ function makeRow(track, play, { key = track.id, marker, extra = [] } = {}) {
   control.append(icon, info, element("span", "track-codec", track.codec || "—"));
   const cells = element("span", "track-metadata");
   const spoken = [];
-  for (const { heading, label, read } of visibleTrackColumns) {
-    const value = read(track);
+  for (const { id, heading, label, read, listening } of visibleTrackColumns) {
+    const value = listening ? "" : read(track);
     const cell = element("span", "track-metadata-cell");
-    cell.append(element("span", "track-metadata-label", heading), element("span", "", value || "—"));
+    const display = element("span", "", value || "—");
+    if (listening && play) display.dataset.listeningColumn = id;
+    cell.append(element("span", "track-metadata-label", heading), display);
     cells.append(cell);
     if (value) spoken.push(`${label} ${value.replace(/^≈ /, "около ")}`);
   }
@@ -884,9 +761,11 @@ function makeRow(track, play, { key = track.id, marker, extra = [] } = {}) {
   item.append(control);
   if (play) {
     const label = [`Воспроизвести «${track.title}»`, track.artist, track.album, track.codec, ...spoken, time === "—" ? "" : time];
-    control.setAttribute("aria-label", label.filter(Boolean).join(", "));
+    control.dataset.playLabel = label.filter(Boolean).join(", ");
+    control.dataset.listeningTrack = track.id;
+    renderTrackListening(control);
     const actions = buttonGroup("track-actions", [
-      favoriteButton(track, key),
+      albumTrackButton(track, key),
       action("В конец очереди", () => addToQueue([track.id], "end"), { glyph: "+", key: key + ":queue" }),
       action("Воспроизвести следующим", () => addToQueue([track.id], "next"), { glyph: "↪", key: key + ":next" }),
       action("Добавить в плейлист", (event) => openPlaylistForm("add", track, event.currentTarget),
@@ -914,13 +793,8 @@ function setLibrary(nextLibrary) {
     // The same relative track ID may belong to two different source folders.
     tracksById = new Map(library.tracks.map((track) => [track.id, track]));
     libraryGeneration += 1;
-    history = null;
-    historyRequest += 1;
-    historyPending = false;
-    editorialReads.delete("stats");
-    renderHistory();
-    renderSnapshot(byId("history-stats"), [libraryGeneration], () => []);
-    favoriteIds.clear();
+    resetListeningStats();
+    resetPersonalAlbum();
     playbackEpoch += 1;
     pollPlaybackState();
     refreshEditorial();
@@ -1183,15 +1057,7 @@ ui.driveConfirm.addEventListener("click", () => {
   runDriveAction("drive_sync", { folder });
 });
 
-ui.agentReveal.addEventListener("click", () => {
-  if (!connected || !ui.agentOptions.open || document.hidden) return;
-  if (agentRequested) hideAgentConnection();
-  else revealAgentConnection();
-});
-
-ui.agentOptions.addEventListener("toggle", () => {
-  if (!ui.agentOptions.open) hideAgentConnection();
-});
+ui.agentCopy.addEventListener("click", copyAgentSetup);
 
 ui.navigation.addEventListener("click", (event) => {
   const button = event.target.closest("[data-view]");
@@ -1202,20 +1068,11 @@ ui.downloadNext.addEventListener("click", () => changeDownloadPage(downloadPage.
 ui.downloadFollow.addEventListener("click", () => changeDownloadPage(null));
 ui.emptySettings.addEventListener("click", () => selectView("settings"));
 
-ui.historyRetry.addEventListener("click", pollHistory);
-ui.historyPrevious.addEventListener("click", () => {
-  if (ui.historyPrevious.getAttribute("aria-disabled") === "false") loadHistory(historyOffset - historyPageSize);
-});
-ui.historyNext.addEventListener("click", () => {
-  if (ui.historyNext.getAttribute("aria-disabled") === "false") loadHistory(historyOffset + historyPageSize);
-});
-
 const byId = (id) => document.getElementById(id);
 const all = (selector) => [...document.querySelectorAll(selector)];
 const snapshotKeys = new WeakMap();
 const editorialReads = new Map();
 const smartLists = [
-  ["favorites", "♥ Избранное"],
   ["most_played", "Часто слушаемые"],
   ["recently_played", "Недавно играли"],
   ["unplayed", "Никогда не играли"],
@@ -1226,17 +1083,16 @@ let libraryGeneration = 0;
 let libraryView = "tracks";
 let collectionDetail = null;
 let collectionIndex = null;
-let collectionIndexKey = null;
+let albumDetailTracks = null;
 let trackFilter = "all";
 let sortDirection = "asc";
 let trackOffset = 0;
 let trackPage = null;
 let trackQueryTimer;
 let trackLookupRequest = 0;
-let statsPeriod = 7;
-let historyQuery = "";
-let historyQueryTimer;
-let historyWriting = false;
+let statsPeriod = Number(byId("listening-period").value) || null;
+let listeningMetrics = null;
+let nextStatsReadAt = 0;
 let playlistId = null;
 let playlistWriting = false;
 let playlistForm = null;
@@ -1248,8 +1104,11 @@ let queueLane = Promise.resolve();
 let queueReadKey = null;
 let playbackRevision = null;
 let renderedTrackId;
-const favoriteIds = new Set();
-const favoriteWrites = new Set();
+const personalAlbumId = "personal:favorites";
+const personalAlbumTrackIds = new Set();
+const albumWrites = new Set();
+let personalAlbumTracks = null;
+let personalAlbumRevision = 0;
 
 function action(label, onClick, { glyph, key, primary = false, blocked = false, className } = {}) {
   const button = element("button", className ?? (glyph ? "icon-button" : primary ? "button button-primary" : "button button-quiet"), glyph ?? label);
@@ -1325,7 +1184,16 @@ function gainLabel(db, scope) {
   return Number.isFinite(db) ? `${db > 0 ? "+" : ""}${number.format(db)} дБ · ${scope}` : "";
 }
 
+const trackListeningColumns = [
+  { id: "listened-time", heading: "Прослушано", label: "Прослушано", width: 1.05, listening: true,
+    read: (metrics) => listeningTotal(metrics?.total_ms ?? 0) },
+  { id: "play-count", heading: "Сеансы", label: "Прослушиваний", width: 0.72, listening: true,
+    read: (metrics) => number.format(metrics?.play_count ?? 0) },
+  { id: "last-played", heading: "Последний раз", label: "Последнее прослушивание", width: 1.15, listening: true,
+    read: (metrics) => metrics ? new Date(metrics.last_played_at * 1000).toLocaleDateString("ru-RU") : "" },
+];
 const trackMetadataColumns = [
+  ...trackListeningColumns,
   { id: "sample-rate", heading: "Частота", label: "Частота дискретизации", width: 0.9, read: sampleRate },
   { id: "bit-depth", heading: "Биты", label: "Разрядность", width: 0.55, read: bitDepth },
   { id: "bitrate", heading: "Битрейт", label: "Битрейт", width: 1.25, read: trackBitrateLabel },
@@ -1336,16 +1204,32 @@ const trackMetadataColumns = [
   { id: "replay-gain", heading: "ReplayGain", label: "ReplayGain", width: 1.35, read: (track) =>
     [gainLabel(track.replaygain_track_db, "трек"), gainLabel(track.replaygain_album_db, "альбом")].filter(Boolean).join(" / ") },
 ];
-const trackColumnStorageKey = "feoms-track-columns";
+const trackColumnStorageKey = "feoms-track-columns-v2";
+const defaultListeningColumns = ["listened-time", "play-count"];
 let visibleTrackColumns = [];
 let trackColumnKey = "";
+
+function renderTrackListening(control) {
+  const metrics = listeningMetrics?.get(control.dataset.listeningTrack);
+  const label = [control.dataset.playLabel];
+  for (const display of control.querySelectorAll("[data-listening-column]")) {
+    const column = trackListeningColumns.find(({ id }) => id === display.dataset.listeningColumn);
+    const value = listeningMetrics ? column.read(metrics) : "";
+    text(display, value || "—");
+    if (value) label.push(`${column.label} ${value}`);
+  }
+  const accessibleLabel = label.join(", ");
+  if (control.getAttribute("aria-label") !== accessibleLabel) control.setAttribute("aria-label", accessibleLabel);
+}
 
 function loadTrackColumns() {
   try {
     const saved = JSON.parse(localStorage.getItem(trackColumnStorageKey));
     if (Array.isArray(saved)) return saved;
+    const previous = JSON.parse(localStorage.getItem("feoms-track-columns"));
+    if (Array.isArray(previous)) return [...defaultListeningColumns, ...previous];
   } catch { /* Defaults apply when local storage is unavailable. */ }
-  return ["sample-rate", "bit-depth", "bitrate"];
+  return [...defaultListeningColumns, "sample-rate", "bit-depth", "bitrate"];
 }
 
 function setTrackColumns(ids, save = false) {
@@ -1444,62 +1328,84 @@ function renderTrackSnapshot(container, signature, render) {
   renderSnapshot(container, [trackColumnKey, signature], render);
 }
 
-function favoriteButton(track, key) {
-  const button = action("В избранное", () => toggleFavorite(track.id), {
-    glyph: "♡", key: `${key}:favorite`, className: "icon-button heart",
+function albumTrackButton(track, key) {
+  const button = action("Добавить в альбом «Избранное»", () => toggleAlbumTrack(track.id), {
+    key: `${key}:album`, className: "icon-button",
   });
-  button.dataset.favoriteTrack = track.id;
-  setHeart(button, track.id === playback?.track_id ? playback.is_favorite : favoriteIds.has(track.id));
+  const icon = element("span", "icon icon-album");
+  icon.setAttribute("aria-hidden", "true");
+  button.replaceChildren(icon);
+  button.dataset.albumTrack = track.id;
+  renderAlbumTrackButton(button, track.id);
   return button;
 }
 
-function setHeart(button, favorite) {
-  text(button, favorite ? "♥" : "♡");
-  const pressed = String(Boolean(favorite));
+function inPersonalAlbum(id) {
+  return personalAlbumTracks ? personalAlbumTrackIds.has(id) : id === playback?.track_id && playback.is_favorite;
+}
+
+function renderAlbumTrackButton(button, id) {
+  const included = id != null && inPersonalAlbum(id);
+  const pressed = String(Boolean(included));
   if (button.getAttribute("aria-pressed") !== pressed) button.setAttribute("aria-pressed", pressed);
-  labelButton(button, favorite ? "Убрать из избранного" : "В избранное");
+  labelButton(button, included ? "Убрать из альбома «Избранное»" : "Добавить в альбом «Избранное»");
 }
 
-function renderFavoriteButtons() {
-  for (const button of all("[data-favorite-track]")) {
-    const id = button.dataset.favoriteTrack;
-    setHeart(button, id === playback?.track_id ? playback.is_favorite : favoriteIds.has(id));
-  }
+function renderAlbumTrackButtons() {
+  for (const button of all("[data-album-track]")) renderAlbumTrackButton(button, button.dataset.albumTrack);
+  renderAlbumTrackButton(currentAlbumTrack, playback?.track_id);
 }
 
-async function toggleFavorite(id) {
-  if (!connected || !id || favoriteWrites.has(id)) return;
-  favoriteWrites.add(id);
+function resetPersonalAlbum() {
+  editorialReads.delete("personal-album");
+  personalAlbumTracks = null;
+  personalAlbumTrackIds.clear();
+  if (collectionIndex?.category === "albums") collectionIndex = null;
+  personalAlbumRevision += 1;
+}
+
+function acceptPersonalAlbum(tracks) {
+  if (personalAlbumTracks?.length === tracks.length &&
+      tracks.every((track, index) => personalAlbumTracks[index].id === track.id)) return;
+  personalAlbumTracks = tracks;
+  personalAlbumTrackIds.clear();
+  for (const track of tracks) personalAlbumTrackIds.add(track.id);
+  personalAlbumRevision += 1;
+  renderAlbumTrackButtons();
+  if (view === "library" && libraryView === "albums") refreshCollection();
+}
+
+async function toggleAlbumTrack(id) {
+  if (!connected || !id || albumWrites.has(id)) return;
+  albumWrites.add(id);
   const generation = libraryGeneration;
-  editorialReads.delete("favorites");
+  const profile = personalStatus?.enabled ? personalStatus.account : null;
+  const included = !inPersonalAlbum(id);
+  editorialReads.delete("personal-album");
   try {
-    const favorite = await request("toggle_favorite", { track_id: id, request_id: globalThis.crypto?.randomUUID?.() });
-    if (generation !== libraryGeneration) return;
-    if (favorite) favoriteIds.add(id);
-    else favoriteIds.delete(id);
+    const saved = await request("set_album_track", { id: personalAlbumId, track_id: id, included });
+    if (generation !== libraryGeneration || profile !== (personalStatus?.enabled ? personalStatus.account : null)) return;
     playbackEpoch += 1;
-    if (playback?.track_id === id) playback = { ...playback, is_favorite: favorite };
-    renderFavoriteButtons();
+    if (playback?.track_id === id) playback = { ...playback, is_favorite: saved };
+    if (personalAlbumTracks && saved !== personalAlbumTrackIds.has(id)) {
+      const rest = personalAlbumTracks.filter((track) => track.id !== id);
+      acceptPersonalAlbum(saved ? [tracksById.get(id), ...rest] : rest);
+    }
     renderPlayback();
   } catch (failure) {
     showEditorialError(failure);
   } finally {
-    favoriteWrites.delete(id);
+    albumWrites.delete(id);
     pollPlaybackState();
     refreshEditorial();
   }
 }
 
-function refreshFavorites() {
-  if (favoriteWrites.size || !library?.tracks.length) return;
+function refreshPersonalAlbum() {
+  if (albumWrites.size || !library) return;
   const generation = libraryGeneration;
-  refreshData("favorites", () => request("get_favorites"), (tracks) => {
-    if (generation !== libraryGeneration || favoriteWrites.size) return;
-    const next = new Set(tracks.map((track) => track.id));
-    if (next.size === favoriteIds.size && [...next].every((id) => favoriteIds.has(id))) return;
-    favoriteIds.clear();
-    for (const id of next) favoriteIds.add(id);
-    renderFavoriteButtons();
+  refreshData("personal-album", () => request("get_album_tracks", { id: personalAlbumId }), (tracks) => {
+    if (generation === libraryGeneration) acceptPersonalAlbum(tracks);
   });
 }
 
@@ -1511,7 +1417,6 @@ function trackQueryKey() {
 function libraryTrackCriteria() {
   return {
     query: ui.search.value,
-    favorites_only: trackFilter === "favorites",
     lossless_only: trackFilter === "lossless",
     hi_res_only: trackFilter === "hires",
     sort_by: byId("library-sort").value,
@@ -1545,7 +1450,7 @@ function refreshTracks() {
   }
   const key = trackQueryKey();
   const criteria = libraryTrackCriteria();
-  const live = ["recently_played", "most_played"].includes(criteria.sort_by) || criteria.favorites_only;
+  const live = ["recently_played", "most_played"].includes(criteria.sort_by);
   if (trackPage?.key === key && !live) return;
   refreshData("tracks", () => request("library_query", { ...criteria, offset: trackOffset, limit: trackPageSize }), (page) => {
     if (key !== trackQueryKey()) return;
@@ -1586,28 +1491,9 @@ function matchesCatalogTag(track, kind, tag) {
     (kind === "artist" && searchText(track.album_artist?.trim() ?? "") === tag);
 }
 
-function compareCatalogText(left, right) {
-  // Rust string ordering compares UTF-8 bytes, in Unicode code point order.
-  let index = 0;
-  while (index < left.length && index < right.length) {
-    const a = left.codePointAt(index);
-    const b = right.codePointAt(index);
-    if (a !== b) return a - b;
-    index += a > 0xFFFF ? 2 : 1;
-  }
-  return left.length - right.length;
-}
-
 function selectedCollectionTracks(detail) {
-  const tracks = library?.tracks ?? [];
-  if (detail.kind === "album") {
-    return tracks.filter((track) => albumKey(track) === detail.id).sort((a, b) =>
-      (a.disc_number ?? 1) - (b.disc_number ?? 1) ||
-      (a.track_number ?? Infinity) - (b.track_number ?? Infinity) ||
-      compareCatalogText(searchText(a.title), searchText(b.title)) || compareCatalogText(a.id, b.id));
-  }
   const tag = searchText(detail.id.trim());
-  return tracks.filter((track) => matchesCatalogTag(track, detail.kind, tag));
+  return (library?.tracks ?? []).filter((track) => matchesCatalogTag(track, detail.kind, tag));
 }
 
 function showCollectionDetail(detail) {
@@ -1615,7 +1501,7 @@ function showCollectionDetail(detail) {
   refreshCollection();
 }
 
-function openCollectionFromHistory(kind, entry) {
+function openCollectionFromStats(kind, entry) {
   const name = kind === "album" ? entry.album : entry.artist;
   const normalized = searchText(name.trim());
   const track = library?.tracks.find((track) => {
@@ -1627,10 +1513,11 @@ function openCollectionFromHistory(kind, entry) {
     searchLibrary(name);
     return;
   }
-  selectView("library");
   selectLibraryView(kind === "album" ? "albums" : "artists");
   showCollectionDetail({ kind, id: kind === "album" ? albumKey(track) : name,
     name, subtitle: kind === "album" ? entry.artist : undefined });
+  (byId("library-collection").querySelector(".back-link") ??
+    byId("library-nav").querySelector("[aria-current]"))?.focus();
 }
 
 function collectionCard({ title, subtitle, cover, badge, onOpen, key }) {
@@ -1705,10 +1592,12 @@ function renderCollectionDetail(detail, tracks) {
       action("В очередь", () => addToQueue(tracks.map((track) => track.id), "end"),
         { key: "collection-enqueue", blocked: !tracks.length }),
     ]);
-    const rows = tracks.map((track) => makeRow(track, play,
-      { marker: detail.kind === "album" ? track.track_number?.toString() : undefined }));
+    const personal = detail.id === personalAlbumId;
+    const rows = tracks.map((track, index) => makeRow(track, play,
+      { marker: personal ? String(index + 1) : detail.kind === "album" ? track.track_number?.toString() : undefined }));
+    const emptyMessage = personal ? "Добавьте треки в этот альбом из медиатеки." : "В этой подборке пока нет треков.";
     const content = rows.length ? trackList(detail.name, rows)
-      : [element("p", "empty muted", "В этой подборке пока нет треков.")];
+      : [element("p", "empty muted", emptyMessage)];
     return [back, header, buttons, ...content];
   });
   renderControls();
@@ -1718,6 +1607,23 @@ function refreshCollection() {
   const root = byId("library-collection");
   const detail = collectionDetail;
   if (detail) {
+    if (detail.kind === "album") {
+      const generation = libraryGeneration;
+      const key = `${generation}:album:${detail.id}`;
+      const tracks = detail.id === personalAlbumId ? personalAlbumTracks
+        : albumDetailTracks?.key === key ? albumDetailTracks.tracks : null;
+      if (tracks) renderCollectionDetail(detail, tracks);
+      else {
+        renderSnapshot(root, [key, "loading"], () => [element("p", "muted section-heading", "Загружаем…")]);
+        if (detail.id === personalAlbumId) refreshPersonalAlbum();
+        else refreshData(key, () => request("get_album_tracks", { id: detail.id }), (items) => {
+          if (collectionDetail?.id !== detail.id || generation !== libraryGeneration) return;
+          albumDetailTracks = { key, tracks: items };
+          if (view === "library") renderCollectionDetail(collectionDetail, items);
+        });
+      }
+      return;
+    }
     if (detail.kind !== "smart_playlist") {
       renderCollectionDetail(detail, selectedCollectionTracks(detail));
       return;
@@ -1732,21 +1638,24 @@ function refreshCollection() {
     renderCollectionIndex(smartLists);
     return;
   }
-  const key = `${libraryGeneration}:${category}`;
-  if (collectionIndexKey === key) {
-    renderCollectionIndex(collectionIndex);
-    return;
+  const generation = libraryGeneration;
+  const revision = personalAlbumRevision;
+  const key = `${generation}:${category}:${category === "albums" ? revision : 0}`;
+  if (collectionIndex?.category === category && collectionIndex.generation === generation) {
+    renderCollectionIndex(collectionIndex.items);
+    if (collectionIndex.key === key) return;
+  } else {
+    renderSnapshot(root, [key, "loading"], () => [element("p", "muted section-heading", "Загружаем…")]);
   }
-  renderSnapshot(root, [key, "loading"], () => [element("p", "muted section-heading", "Загружаем…")]);
   const loaders = {
     albums: () => request("list_albums"),
     artists: () => request("list_artists"),
     genres: () => request("list_genres"),
   };
   refreshData(key, loaders[category], (items) => {
-    if (libraryView !== category || collectionDetail || key !== `${libraryGeneration}:${category}`) return;
-    collectionIndex = items;
-    collectionIndexKey = key;
+    if (libraryView !== category || collectionDetail || generation !== libraryGeneration ||
+        (category === "albums" && revision !== personalAlbumRevision)) return;
+    collectionIndex = { key, category, generation, items };
     renderCollectionIndex(items);
   });
 }
@@ -2068,22 +1977,44 @@ function addToQueue(ids, position) {
 }
 
 
+let listeningSummary = null;
+
+function invalidateListeningRead() {
+  editorialReads.delete("stats");
+  nextStatsReadAt = 0;
+}
+
+function resetListeningStats() {
+  invalidateListeningRead();
+  listeningMetrics = null;
+  listeningSummary = null;
+  for (const metric of ui.listeningTotals.querySelectorAll("dd")) text(metric, "—");
+  for (const row of all("[data-listening-track]")) renderTrackListening(row);
+  renderSnapshot(byId("listening-stats"), null, () => []);
+  optionalText(byId("listening-status"), "");
+}
+
 function refreshStats() {
+  if (!connected || view === "settings" || document.hidden ||
+      editorialReads.has("stats") || performance.now() < nextStatsReadAt) return;
+  nextStatsReadAt = performance.now() + 12_000;
   const days = statsPeriod;
-  const generation = libraryGeneration;
-  refreshData("stats", () => request("listening_stats", { days, limit: 5 }), (stats) => {
-    if (view !== "history" || days !== statsPeriod || generation !== libraryGeneration) return;
-    ui.historyTotals.hidden = false;
-    text(ui.historyTotal, listeningTotal(stats.total_ms));
-    text(ui.historySessions, number.format(stats.total_sessions));
-    text(byId("history-unique"), number.format(stats.unique_tracks));
-    text(byId("history-streak"), number.format(stats.streak_days));
-    renderStats(stats);
-  });
+  refreshData("stats", () => request("listening_stats", { days, limit: 5, include_track_metrics: true }),
+    ({ track_metrics, ...stats }) => {
+      listeningMetrics = new Map(Object.entries(track_metrics ?? {}));
+      listeningSummary = stats;
+      text(ui.listeningTotal, listeningTotal(stats.total_ms));
+      text(ui.listeningSessions, number.format(stats.total_sessions));
+      text(byId("listening-unique"), number.format(stats.unique_tracks));
+      text(byId("listening-streak"), number.format(stats.streak_days));
+      for (const row of all("[data-listening-track]")) renderTrackListening(row);
+      optionalText(byId("listening-status"), "");
+      if (byId("listening-details").open) renderStats(stats);
+    }, () => optionalText(byId("listening-status"), "Не удалось обновить статистику прослушиваний."));
 }
 
 function renderStats(stats) {
-  renderSnapshot(byId("history-stats"), [libraryGeneration, stats], () => {
+  renderSnapshot(byId("listening-stats"), [libraryGeneration, stats], () => {
     const daily = element("section", "stats-section");
     daily.append(element("h3", "", "По дням"));
     const days = stats.daily_activity;
@@ -2114,9 +2045,9 @@ function renderStats(stats) {
       ["Треки", stats.top_tracks, (entry) => entry.title, (entry) => entry.available_track_id
         ? () => playCommand("play", { id: entry.available_track_id, expected_source_key: entry.source_key }) : null],
       ["Исполнители", stats.top_artists, (entry) => entry.artist,
-        (entry) => () => openCollectionFromHistory("artist", entry)],
+        (entry) => () => openCollectionFromStats("artist", entry)],
       ["Альбомы", stats.top_albums, (entry) => entry.album,
-        (entry) => () => openCollectionFromHistory("album", entry)],
+        (entry) => () => openCollectionFromStats("album", entry)],
     ];
     for (const [heading, entries, getTitle, getAction] of ranking) {
       const section = element("section", "stats-section");
@@ -2130,7 +2061,9 @@ function renderStats(stats) {
           : element("span", "ranked-title", title);
         if (heading === "Треки" && entry.available_track_id) name.dataset.lookupTrack = entry.available_track_id;
         name.title = title;
-        row.append(name, element("span", "muted", listeningTotal(entry.total_ms)));
+        const count = countLabel(entry.play_count, { one: "сеанс", few: "сеанса", many: "сеансов" });
+        const metrics = element("span", "ranked-metrics muted", `${listeningTotal(entry.total_ms)} · ${count}`);
+        row.append(name, metrics);
         list.append(row);
       });
       section.append(entries.length ? list : element("p", "muted", "Нет данных"));
@@ -2138,22 +2071,6 @@ function renderStats(stats) {
     }
     return [daily, groups];
   });
-}
-
-async function deleteHistoryEntry(sessionId) {
-  if (!connected || historyWriting) return;
-  historyWriting = true;
-  historyRequest += 1;
-  historyPending = false;
-  editorialReads.delete("stats");
-  try {
-    await request("delete_history_entry", { session_id: sessionId });
-  } catch (failure) {
-    showEditorialError(failure);
-  } finally {
-    historyWriting = false;
-    pollHistory();
-  }
 }
 
 function searchLibrary(query = "") {
@@ -2170,9 +2087,12 @@ function searchLibrary(query = "") {
 
 function revealTrackRow(id) {
   const panel = views.get(view).panel;
-  const row = [...panel.querySelectorAll("[data-play-track], [data-lookup-track]")].find((button) =>
+  const matches = (button) =>
     (button.dataset.playTrack ?? button.dataset.lookupTrack) === id &&
-    !button.closest("[hidden]") && (!ui.tracks.contains(button) || trackPage?.key === trackQueryKey()));
+    !button.closest("[hidden], details:not([open])") &&
+    (!ui.tracks.contains(button) || trackPage?.key === trackQueryKey());
+  const row = [...panel.querySelectorAll("[data-play-track]")].find(matches) ??
+    [...panel.querySelectorAll("[data-lookup-track]")].find(matches);
   if (!row) return false;
   if (!lyricsPanel.hidden) setLyricsOpen(false);
   row.focus({ preventScroll: true });
@@ -2198,8 +2118,7 @@ async function lookupCurrentTrack() {
     return;
   }
 
-  const location = () => JSON.stringify([view, libraryView, collectionDetail, playlistId, historyOffset,
-    historyQuery, trackQueryKey()]);
+  const location = () => JSON.stringify([view, libraryView, collectionDetail, playlistId, trackQueryKey()]);
   const before = location();
   const relevant = () => lookup === trackLookupRequest && playback?.track_id === id && location() === before;
   const read = (criteria) => request("library_query", { ...criteria, around_track_id: id, limit: trackPageSize });
@@ -2209,7 +2128,7 @@ async function lookupCurrentTrack() {
     let page = await read(criteria);
     if (!relevant()) return;
     if (!containsTrack(page) && (criteria.query || trackFilter !== "all")) {
-      criteria = { ...criteria, query: "", favorites_only: false, lossless_only: false, hi_res_only: false };
+      criteria = { ...criteria, query: "", lossless_only: false, hi_res_only: false };
       page = await read(criteria);
       if (!relevant()) return;
     }
@@ -2219,7 +2138,7 @@ async function lookupCurrentTrack() {
     }
     clearTimeout(trackQueryTimer);
     ui.search.value = criteria.query;
-    if (!criteria.favorites_only && !criteria.lossless_only && !criteria.hi_res_only) {
+    if (!criteria.lossless_only && !criteria.hi_res_only) {
       trackFilter = "all";
       renderTrackFilters();
     }
@@ -2745,7 +2664,7 @@ const lyricsPanel = byId("player-lyrics");
 const lyricsToggle = byId("lyrics-toggle");
 const volumeInput = byId("volume");
 const dockTools = volumeInput.closest(".dock-tools");
-const currentHeartButtons = all("[data-current-favorite]");
+const currentAlbumTrack = byId("current-album-track");
 const transportButtons = {
   previous: ui.previous, toggle: ui.toggle, next: ui.next,
   shuffle: document.querySelector('[data-transport="shuffle"]'),
@@ -2760,7 +2679,7 @@ function renderEditorialControls({ desktop, canControl, hasActiveAudio }) {
   disabled(transportButtons.shuffle, !canControl || playbackPending);
   disabled(transportButtons.repeat, !canControl || playbackPending);
   disabled(transportButtons.mute, !desktop || !canControl || playbackPending);
-  for (const button of currentHeartButtons) button.disabled = !canControl || !tracksById.has(playback.track_id);
+  currentAlbumTrack.disabled = !canControl || !tracksById.has(playback.track_id);
   volumeInput.disabled = !desktop || !canControl || (playbackPending && !volumeDragging);
   lyricsToggle.disabled = lyricsPanel.hidden && (!canControl || !tracksById.has(playback?.track_id));
   const offline = byId("offline-status");
@@ -2776,8 +2695,7 @@ function renderEditorialPlayback(track, title, contextName) {
   const resumeButton = byId("resume-last");
   optionalText(resumeButton, resumed ? `Продолжить: ${resumed.title} · ${formatTime(playback.last_position_secs)}` : "");
   resumeButton.disabled = playbackPending || Boolean(playbackReadError);
-  for (const button of currentHeartButtons) setHeart(button, playback?.is_favorite);
-  renderFavoriteButtons();
+  renderAlbumTrackButtons();
   updateCurrentArtwork(track);
   renderLyrics(track);
   if (!playback) return;
@@ -2831,18 +2749,18 @@ function moveVolume(delta) {
 function refreshEditorial() {
   if (document.hidden) return;
   pollPersonalSync();
-  if (view === "history") pollHistory();
   if (!connected) {
     if (view === "queue" || view === "playlists") setEditorialNotice("Откройте приложение FEOMS.");
     return;
   }
+  refreshStats();
   refreshQueue();
   if (view === "library") selectLibraryView(libraryView);
   if (view === "settings") {
     refreshAudioSettings();
     refreshStorage();
   }
-  refreshFavorites();
+  refreshPersonalAlbum();
   refreshPlaylists();
 }
 
@@ -2876,8 +2794,8 @@ function shortcuts(event) {
     KeyP: () => ui.previous.click(),
     KeyS: flipShuffle,
     KeyR: cycleRepeat,
-    KeyL: () => toggleFavorite(tracksById.get(playback?.track_id)?.id),
-    KeyF: () => toggleFavorite(tracksById.get(playback?.track_id)?.id),
+    KeyL: () => toggleAlbumTrack(tracksById.get(playback?.track_id)?.id),
+    KeyF: () => toggleAlbumTrack(tracksById.get(playback?.track_id)?.id),
     "/": searchLibrary,
     KeyQ: () => selectView("queue"),
   };
@@ -2942,8 +2860,7 @@ function releasePointer(event) {
 for (const type of ["pointerup", "pointercancel"]) {
   window.addEventListener(type, (event) => requestAnimationFrame(() => releasePointer(event)));
 }
-for (const button of currentHeartButtons) button.addEventListener("click", () =>
-  toggleFavorite(tracksById.get(playback?.track_id)?.id));
+currentAlbumTrack.addEventListener("click", () => toggleAlbumTrack(tracksById.get(playback?.track_id)?.id));
 byId("replay-gain").addEventListener("change", (event) => {
   const mode = event.currentTarget.value;
   writeAudioSettings(() => request("set_replay_gain", { mode }));
@@ -3038,20 +2955,14 @@ byId("playlist-export-copy").addEventListener("click", async () => {
   }
 });
 byId("queue-clear").addEventListener("click", () => changeQueue(() => request("queue_clear")));
-byId("history-search").addEventListener("input", (event) => {
-  const input = event.currentTarget;
-  clearTimeout(historyQueryTimer);
-  historyQueryTimer = setTimeout(() => {
-    historyQuery = input.value.trim();
-    if (connected && view === "history") loadHistory(0);
-    else historyOffset = 0;
-  }, 150);
-});
-byId("history-period").addEventListener("change", (event) => {
+byId("listening-period").addEventListener("change", (event) => {
   const value = event.currentTarget.value;
   statsPeriod = value ? Number(value) : null;
-  editorialReads.delete("stats");
+  resetListeningStats();
   refreshStats();
+});
+byId("listening-details").addEventListener("toggle", (event) => {
+  if (event.currentTarget.open && listeningSummary) renderStats(listeningSummary);
 });
 document.addEventListener("keydown", handleFallbackDialogKey);
 document.addEventListener("keydown", shortcuts);
@@ -3078,6 +2989,15 @@ let personalBusy = false;
 let personalRead = false;
 let personalCheckedAt = -Infinity;
 
+function acceptPersonalStatus(status) {
+  const previous = personalStatus?.enabled ? personalStatus.account : null;
+  const active = status.enabled ? status.account : null;
+  personalStatus = status;
+  if (previous === active) return;
+  resetPersonalAlbum();
+  resetListeningStats();
+}
+
 function renderPersonalStatus() {
   const visibility = {
     authorize: drive?.configured && personalStatus && !personalStatus.authorized,
@@ -3098,7 +3018,7 @@ function renderPersonalStatus() {
   const pending = personalStatus?.pending_operations ?? 0;
   const incoming = personalStatus?.pending_downloads ?? 0;
   const checked = personalStatus?.last_sync;
-  const time = checked ? historyDate.format(new Date(checked * 1000)) : "";
+  const time = checked ? personalDate.format(new Date(checked * 1000)) : "";
   const state = !personalStatus ? "Проверяем профиль…" : personalStatus.enabled
     ? ["Общий профиль", "К отправке: " + number.format(pending), incoming ? "К получению: " + number.format(incoming) : "",
       time ? "Последняя сверка: " + time : "Ожидает первой сверки"].filter(Boolean).join(" · ")
@@ -3110,10 +3030,10 @@ function renderPersonalStatus() {
   const preview = personalPreview;
   const info = preview ? [
     "Аккаунт " + (preview.label ?? preview.account.slice(-8)),
-    "Сеансы: " + number.format(preview.listening_sessions) + ", избранное: " + number.format(preview.favorites)
+    "Сеансы: " + number.format(preview.listening_sessions) + ", треки альбома «Избранное»: " + number.format(preview.favorites)
       + ", плейлисты: " + number.format(preview.playlists),
     preview.skipped ? "Локальные или другие записи сохранятся на устройстве: " + number.format(preview.skipped) : "",
-    "Очистка общей истории скрывает записи на устройствах. Ранние пакеты и снимки в Drive сохраняют их содержимое",
+    "Google Drive хранит данные прослушиваний в пакетах синхронизации и резервных копиях",
   ].filter(Boolean).join(". ") + "." : "";
   optionalText(byId("personal-sync-preview"), info);
 }
@@ -3125,7 +3045,7 @@ function renderPersonalDevices(devices) {
     const track = tracksById.get(device.state.track_id);
     const name = track?.title ?? "Устройство " + device.installation.slice(-6);
     const caption = "Продолжить · " + name + " · " + formatTime(device.state.position_secs)
-      + " · " + historyDate.format(new Date(device.state.updated_at * 1000));
+      + " · " + personalDate.format(new Date(device.state.updated_at * 1000));
     return action(caption, () => personalAction("resume_personal_device", { installation: device.installation }),
       { key: device.installation });
   }));
@@ -3140,7 +3060,7 @@ async function pollPersonalSync(force = false) {
   try {
     const status = await request("personal_sync_status");
     if (personalBusy) return;
-    personalStatus = status;
+    acceptPersonalStatus(status);
     renderPersonalStatus();
     const options = byId("personal-sync-options");
     options.hidden = false;
@@ -3174,9 +3094,9 @@ async function personalAction(op, fields) {
         acceptPlayback(result);
         break;
       default:
-        personalStatus = result;
+        acceptPersonalStatus(result);
         personalPreview = null;
-        editorialReads.delete("stats");
+        invalidateListeningRead();
         editorialReads.delete("playlists");
         pollLibraryState();
     }
@@ -3246,10 +3166,8 @@ if (connected) {
     request("drive_check").catch(() => {}).finally(() => pollDriveState(true));
   });
   window.addEventListener("offline", renderDrive);
-  window.addEventListener("pagehide", hideAgentConnection);
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) hideAgentConnection();
-    else poll();
+    if (!document.hidden) poll();
   });
 } else {
   libraryReadError = "Откройте приложение FEOMS.";
