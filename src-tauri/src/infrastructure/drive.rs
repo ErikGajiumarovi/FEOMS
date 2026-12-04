@@ -294,6 +294,19 @@ impl DriveRemote for GoogleDrive {
     fn track_identity(&self, root: &Path, track_id: &str) -> Option<(String, String)> {
         storage::track_identity(&self.base, root, track_id)
     }
+
+    fn authenticated_account_key(&self) -> Result<String, String> {
+        Ok(self.api()?.account_key())
+    }
+
+    fn personal_sync(&self) -> Result<Box<dyn crate::application::user_sync::Remote + '_>, String> {
+        if !self.auth.personal_scope()? {
+            return Err(
+                "Переподключите Google Drive и разрешите доступ к данным приложения FEOMS.".into(),
+            );
+        }
+        Ok(Box::new(api::PersonalDrive::new(self.api()?)))
+    }
 }
 
 fn item(file: DriveFile) -> DriveItem {

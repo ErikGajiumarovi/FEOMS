@@ -1,4 +1,4 @@
-use crate::domain::{AudioSettings, Bookmark, ResumeState};
+use crate::domain::{AudioSettings, ResumeState};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Mutex};
 
@@ -70,13 +70,34 @@ pub trait UserDataStore: Send + Sync {
     fn set_meta(&self, key: &str, value: &str) -> Result<(), String>;
     fn load_audio_settings(&self) -> Result<AudioSettings, String>;
     fn save_audio_settings(&self, settings: &AudioSettings) -> Result<(), String>;
+    fn save_audio_controls(
+        &self,
+        settings: &AudioSettings,
+        _change: super::user_sync::Change,
+    ) -> Result<(), String> {
+        self.save_audio_settings(settings)
+    }
     fn load_resume_state(&self) -> Result<Option<ResumeState>, String>;
+    fn load_resume_state_for_track(
+        &self,
+        _source_key: &str,
+    ) -> Result<Option<ResumeState>, String> {
+        self.load_resume_state()
+    }
     fn save_resume_state(&self, state: Option<&ResumeState>) -> Result<(), String>;
 
     fn list_favorites(&self) -> Result<Vec<(String, u64)>, String>;
     fn set_favorite(&self, source_key: &str, favorite: bool, added_at: u64)
         -> Result<bool, String>;
     fn is_favorite(&self, source_key: &str) -> Result<bool, String>;
+    fn toggle_favorite(
+        &self,
+        source_key: &str,
+        at: u64,
+        _request_id: Option<&str>,
+    ) -> Result<bool, String> {
+        self.set_favorite(source_key, !self.is_favorite(source_key)?, at)
+    }
 
     fn list_playlists(&self) -> Result<Vec<StoredPlaylistSummary>, String>;
     fn get_playlist(&self, id: &str) -> Result<Option<StoredPlaylist>, String>;
@@ -87,6 +108,26 @@ pub trait UserDataStore: Send + Sync {
         description: Option<&str>,
         now: u64,
     ) -> Result<StoredPlaylist, String>;
+    fn create_playlist_with_items(
+        &self,
+        id: &str,
+        name: &str,
+        description: Option<&str>,
+        items: &[StoredPlaylistItem],
+        now: u64,
+    ) -> Result<StoredPlaylist, String> {
+        let playlist = self.create_playlist(id, name, description, now)?;
+        if items.is_empty() {
+            return Ok(playlist);
+        }
+        self.add_playlist_items(id, items, now)
+            .map_err(|error| match self.delete_playlist(id) {
+                Ok(_) => error,
+                Err(cleanup) => {
+                    format!("{error}. Не удалось удалить незавершённый плейлист: {cleanup}")
+                }
+            })
+    }
     fn update_playlist(
         &self,
         id: &str,
@@ -114,10 +155,6 @@ pub trait UserDataStore: Send + Sync {
         now: u64,
     ) -> Result<StoredPlaylist, String>;
 
-    fn list_bookmarks(&self, source_key: Option<&str>) -> Result<Vec<Bookmark>, String>;
-    fn add_bookmark(&self, bookmark: &Bookmark) -> Result<(), String>;
-    fn delete_bookmark(&self, id: &str) -> Result<bool, String>;
-
     fn get_cached_artwork(
         &self,
         cache_key: &str,
@@ -142,7 +179,6 @@ struct Memory {
     resume: Option<ResumeState>,
     favorites: HashMap<String, u64>,
     playlists: HashMap<String, StoredPlaylist>,
-    bookmarks: HashMap<String, Bookmark>,
     artwork: Vec<CachedArtwork>,
 }
 
@@ -372,38 +408,6 @@ impl UserDataStore for InMemoryUserDataStore {
             playlist.items.insert(to, item);
             Ok(())
         })
-    }
-
-    fn list_bookmarks(&self, source_key: Option<&str>) -> Result<Vec<Bookmark>, String> {
-        let mut bookmarks: Vec<_> = self
-            .lock()?
-            .bookmarks
-            .values()
-            .filter(|bookmark| source_key.is_none_or(|key| key == bookmark.source_key))
-            .cloned()
-            .collect();
-        bookmarks.sort_by(|a, b| {
-            b.created_at
-                .cmp(&a.created_at)
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        Ok(bookmarks)
-    }
-
-    fn add_bookmark(&self, bookmark: &Bookmark) -> Result<(), String> {
-        validate_position(bookmark.position_secs)?;
-        let mut memory = self.lock()?;
-        if memory.bookmarks.contains_key(&bookmark.id) {
-            return Err("Закладка уже существует.".into());
-        }
-        memory
-            .bookmarks
-            .insert(bookmark.id.clone(), bookmark.clone());
-        Ok(())
-    }
-
-    fn delete_bookmark(&self, id: &str) -> Result<bool, String> {
-        Ok(self.lock()?.bookmarks.remove(id).is_some())
     }
 
     fn get_cached_artwork(

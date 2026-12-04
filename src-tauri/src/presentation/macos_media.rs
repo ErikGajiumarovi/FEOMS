@@ -137,7 +137,7 @@ impl MediaSession {
             );
             info.insert(
                 MPNowPlayingInfoPropertyPlaybackRate,
-                &NSNumber::numberWithDouble(if playing { state.speed } else { 0.0 }),
+                &NSNumber::numberWithDouble(if playing { 1.0 } else { 0.0 }),
             );
             self.center
                 .previousTrackCommand()

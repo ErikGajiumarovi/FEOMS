@@ -51,21 +51,23 @@ fn stdio_advertises_every_tool_and_resource_with_the_app_closed() {
             .collect();
         names.sort_unstable();
         let mut expected: Vec<_> = "
-            add_bookmark add_to_playlist cancel_sleep_timer check_drive_changes clear_ab_loop
-            clear_listening_history clear_queue connect_google_drive create_playlist delete_bookmark
+            add_to_playlist check_drive_changes
+            clear_queue connect_google_drive create_playlist
             delete_history_entry delete_playlist disconnect_google_drive enqueue_tracks
-            ensure_feoms_drive_folder export_playlist_m3u get_audio_settings get_drive_downloads
+            ensure_feoms_drive_folder export_playlist_m3u get_album_tracks get_audio_settings get_drive_downloads
             get_drive_status get_favorites get_library get_library_revision get_listening_history
             get_listening_stats get_playback_state get_playlist get_queue get_smart_playlist
             get_storage_info get_track_artwork get_track_lyrics import_playlist_m3u is_mobile
-            list_albums list_artists list_bookmarks list_drive_folders list_genres list_playlists
+            list_albums list_artists list_drive_folders list_genres list_playlists
             move_queue_item next_track pause_playback play_context play_context_index
             play_library_query play_playlist play_queue_item play_track
-            previous_track refresh_library remove_from_playlist remove_from_queue reorder_playlist
-            resume_last_playback resume_playback seek_playback set_ab_loop set_equalizer set_favorite
-            set_local_folder set_muted set_playback_speed set_repeat_mode set_replay_gain set_shuffle
-            set_sleep_timer set_volume stop_playback sync_drive toggle_favorite update_playlist
-            upload_tracks_to_drive
+            previous_track remove_from_playlist remove_from_queue reorder_playlist
+            resume_last_playback resume_playback seek_playback set_album_track set_equalizer set_favorite
+            set_muted set_repeat_mode set_replay_gain set_shuffle
+            set_volume stop_playback sync_drive toggle_favorite update_playlist
+            upload_tracks_to_drive backup_personal_data get_personal_sync_status preview_personal_sync
+            enable_personal_sync use_local_personal_profile sync_personal_data recover_personal_data
+            list_personal_resume_devices resume_from_personal_device
         ".split_whitespace().collect();
         expected.sort_unstable();
         assert_eq!(names, expected);
@@ -94,6 +96,7 @@ fn stdio_advertises_every_tool_and_resource_with_the_app_closed() {
                 "feoms://drive/status",
                 "feoms://favorites",
                 "feoms://library",
+                "feoms://personal-sync",
                 "feoms://playlists",
                 "feoms://queue",
                 "feoms://state",

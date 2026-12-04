@@ -28,6 +28,7 @@ pub fn run() {
     let builder = builder.plugin(tauri_plugin_drive_native::init());
     builder
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
             let dir = app.path().app_local_data_dir()?;
             let Some(lock) = infrastructure::local_files::instance_lock(&dir)? else {
@@ -65,10 +66,11 @@ pub fn run() {
                     Box::new(AudioEngine::new()),
                     Some(drive),
                     Arc::new(database.clone()),
-                    Arc::new(database),
+                    Arc::new(database.clone()),
                 )
                 .map_err(std::io::Error::other)?
-                .with_media_inspector(media),
+                .with_media_inspector(media)
+                .with_personal_sync(Arc::new(database)),
             );
             #[cfg(target_os = "macos")]
             let controls = presentation::macos_media::connect;
@@ -87,13 +89,10 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            desktop::choose_folder,
             desktop::choose_audio_files,
-            desktop::reveal_in_folder,
             desktop::pick_m3u_file,
             desktop::save_playlist_m3u,
-            desktop::save_history_export,
-            desktop::agent_connection,
+            presentation::agent_setup::copy_agent_setup,
             desktop::execute
         ])
         .build(tauri::generate_context!())

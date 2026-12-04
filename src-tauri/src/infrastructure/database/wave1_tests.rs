@@ -9,8 +9,8 @@ use crate::{
         Command, Reply, Service,
     },
     domain::{
-        AudioSettings, Bookmark, EqualizerSettings, Phase, Playback, RepeatMode, ReplayGainMode,
-        ResumeState, Track,
+        AudioSettings, EqualizerSettings, Phase, Playback, RepeatMode, ReplayGainMode, ResumeState,
+        Track,
     },
 };
 use std::{
@@ -31,14 +31,21 @@ fn create_v1(profile: &Path) -> Connection {
     let tx = connection.transaction().unwrap();
     tx.execute_batch(INITIAL_SCHEMA).unwrap();
     let library = Library {
+        drive: Some(DriveFolder {
+            id: "original".into(),
+            name: "Original".into(),
+            downloaded: 1,
+            reused: 0,
+            removed: 0,
+        }),
         tracks: vec![track("old", "Original")],
         ..Library::default()
     };
-    write_library(&tx, &library, Some(Path::new("/test/music"))).unwrap();
+    write_library(&tx, &library, Some(Path::new("drive/cache"))).unwrap();
     tx.execute(
         "INSERT INTO listening_sessions
             (session_id, source_key, track_id, track_metadata, started_at, listened_ms)
-         VALUES ('v1-session', 'local:original', 'old', ?1, 100, 4000)",
+         VALUES ('v1-session', 'drive:original', 'old', ?1, 100, 4000)",
         [serde_json::to_string(&library.tracks[0]).unwrap()],
     )
     .unwrap();
@@ -82,7 +89,7 @@ fn version_one_upgrade_preserves_library_and_history_and_ignores_legacy_json() {
             .unwrap()
             .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
             .unwrap(),
-        3
+        SCHEMA_VERSION
     );
 }
 
@@ -92,12 +99,12 @@ fn version_two_error_rolls_back_every_statement_and_can_retry() {
     let connection = create_v1(profile.path());
     // The collision comes after several v2 tables have already been created.
     connection
-        .execute("CREATE TABLE bookmarks (collision INTEGER)", [])
+        .execute("CREATE TABLE artwork_cache (collision INTEGER)", [])
         .unwrap();
     assert!(DeviceDatabase::open(profile.path())
         .err()
         .unwrap()
-        .contains("bookmarks"));
+        .contains("artwork_cache"));
     let version: u32 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
@@ -105,26 +112,158 @@ fn version_two_error_rolls_back_every_statement_and_can_retry() {
     let leaked_tables: u32 = connection
         .query_row(
             "SELECT COUNT(*) FROM sqlite_schema WHERE name IN ('user_preferences', 'favorites',
-            'playlists', 'playlist_items', 'artwork_cache')",
+            'playlists', 'playlist_items')",
             [],
             |row| row.get(0),
         )
         .unwrap();
     assert_eq!(leaked_tables, 0);
-    connection.execute("DROP TABLE bookmarks", []).unwrap();
+    connection.execute("DROP TABLE artwork_cache", []).unwrap();
     let db = DeviceDatabase::open(profile.path()).unwrap();
     assert_eq!(db.load().unwrap().tracks[0].title, "Original");
     assert_eq!(db.history(0, 1).unwrap().total_sessions, 1);
-    assert!(db.list_bookmarks(None).unwrap().is_empty());
 }
 
 #[test]
 fn future_schema_versions_are_rejected() {
     let profile = tempfile::tempdir().unwrap();
     let c = Connection::open(profile.path().join(DATABASE_FILE)).unwrap();
-    c.pragma_update(None, "user_version", 4).unwrap();
+    c.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+        .unwrap();
     let error = DeviceDatabase::open(profile.path()).err().unwrap();
-    assert!(error.ends_with(": 4."));
+    assert!(error.ends_with(&format!(": {}.", SCHEMA_VERSION + 1)));
+}
+
+#[test]
+fn version_five_removes_saved_speed_and_keeps_other_audio_preferences() {
+    let profile = tempfile::tempdir().unwrap();
+    let db = DeviceDatabase::open(profile.path()).unwrap();
+    {
+        let conn = db.lock().unwrap();
+        conn.pragma_update(None, "user_version", 4).unwrap();
+        conn.execute(
+            "INSERT INTO user_preferences VALUES ('audio', ?1)",
+            [r#"{"speed":1.75,"volume":0.5,"muted":true,"repeat_mode":"all","shuffle":true}"#],
+        )
+        .unwrap();
+    }
+    drop(db);
+    let upgraded = DeviceDatabase::open(profile.path()).unwrap();
+    let stored: String = upgraded
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT value FROM user_preferences WHERE key='audio'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(serde_json::from_str::<serde_json::Value>(&stored)
+        .unwrap()
+        .get("speed")
+        .is_none());
+    assert_eq!(
+        upgraded.load_audio_settings().unwrap(),
+        AudioSettings {
+            volume: 0.5,
+            muted: true,
+            repeat_mode: RepeatMode::All,
+            shuffle: true,
+            ..AudioSettings::default()
+        }
+    );
+}
+
+#[test]
+fn version_four_removes_local_tracks_and_bookmarks_from_device_and_its_import_copy() {
+    let profile = tempfile::tempdir().unwrap();
+    let path = profile.path();
+    let db = DeviceDatabase::open(path).unwrap();
+    let folder = path.join("original-music");
+    fs::create_dir(&folder).unwrap();
+    let original = folder.join("local.flac");
+    fs::write(&original, b"audio").unwrap();
+    db.save(&Library {
+        folder: Some(folder),
+        tracks: vec![track("local.flac", "Local")],
+        ..Library::default()
+    })
+    .unwrap();
+    let legacy = path.join("personal-sync");
+    fs::create_dir(&legacy).unwrap();
+    let backup = legacy.join("local-before-import-fixture.sqlite3");
+    {
+        let db = db.lock().unwrap();
+        db.pragma_update(None, "user_version", 3).unwrap();
+        db.execute_batch(
+            r#"CREATE TABLE bookmarks(label TEXT);
+             INSERT INTO bookmarks VALUES ('retired');
+             INSERT INTO favorites VALUES ('local:folder/local.flac',1), ('drive:cached',2);
+             INSERT INTO playlists VALUES ('mix','Mixed',NULL,1,1);
+             INSERT INTO playlist_items VALUES
+                ('local','mix',0,'local:folder/local.flac','local.flac',1,'Local',NULL,NULL),
+                ('drive','mix',1,'drive:cached','cached',1,'Cached',NULL,NULL);
+             INSERT INTO user_preferences VALUES ('resume','{"source_key":"local:folder/local.flac"}');
+             INSERT INTO artwork_cache VALUES ('old-hash','image/png',X'1234',1,1);"#,
+        )
+        .unwrap();
+        for (id, source) in [
+            ("local", "local:folder/local.flac"),
+            ("drive", "drive:cached"),
+        ] {
+            db.execute(
+                "INSERT INTO listening_sessions (session_id, source_key, track_id, track_metadata, started_at, listened_ms)
+                 VALUES (?1, ?2, ?1, ?3, 100, 4000)",
+                params![id, source, serde_json::to_string(&track(id, id)).unwrap()],
+            )
+            .unwrap();
+        }
+        db.backup("main", &backup, None).unwrap();
+    }
+    drop(db);
+
+    let upgraded = DeviceDatabase::open(path).unwrap();
+    let active = upgraded.load().unwrap();
+    assert!(active.folder.is_none() && active.tracks.is_empty());
+    assert_eq!(
+        upgraded.history(0, 5).unwrap().entries[0].session_id,
+        "drive"
+    );
+    assert_eq!(fs::read(original).unwrap(), b"audio");
+    for db in [
+        Connection::open(upgraded.database_path()).unwrap(),
+        Connection::open(&backup).unwrap(),
+    ] {
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                .unwrap(),
+            SCHEMA_VERSION
+        );
+        for table in ["listening_sessions", "favorites", "playlist_items"] {
+            assert_eq!(
+                query_rows(&db, &format!("SELECT source_key FROM {table}"), [], |row| {
+                    row.get::<_, String>(0)
+                })
+                .unwrap(),
+                ["drive:cached"]
+            );
+        }
+        assert_eq!(
+            db.query_row("SELECT position FROM playlist_items", [], |row| row
+                .get::<_, u64>(0))
+                .unwrap(),
+            0
+        );
+        for query in [
+            "SELECT name FROM sqlite_schema WHERE name='bookmarks'",
+            "SELECT key FROM user_preferences WHERE key='resume'",
+            "SELECT cache_key FROM artwork_cache",
+        ] {
+            assert!(query_rows(&db, query, [], |row| row.get::<_, String>(0))
+                .unwrap()
+                .is_empty());
+        }
+    }
 }
 
 #[test]
@@ -144,32 +283,6 @@ fn playlist_item_move_resolves_the_current_position_after_an_earlier_removal() {
     };
     let updated = db.reorder_playlist_item("playlist", movement, 4).unwrap();
     assert_eq!(updated.items, [b, d, c]);
-}
-
-#[test]
-fn history_export_totals_equal_all_entries_in_one_filtered_snapshot() {
-    let profile = tempfile::tempdir().unwrap();
-    let db = DeviceDatabase::open(profile.path()).unwrap();
-    let drift = track("drift", "Midnight Drift");
-    let other = track("other", "Other");
-    for i in 1..=450 {
-        let track = if i % 2 == 0 { &drift } else { &other };
-        db.checkpoint(&format!("session-{i}"), &track.id, track, i, i * 10)
-            .unwrap();
-    }
-    for (query, expected) in [(None, 450), (Some("drift"), 225), (Some("missing"), 0)] {
-        let exported = db.export_history(query).unwrap();
-        assert_eq!(exported.entries.len(), expected);
-        assert_eq!(exported.total_sessions, exported.entries.len() as u64);
-        assert_eq!(
-            exported.total_ms,
-            exported
-                .entries
-                .iter()
-                .map(|entry| entry.listened_ms)
-                .sum::<u64>()
-        );
-    }
 }
 
 #[test]
@@ -320,7 +433,6 @@ fn saved_settings() -> AudioSettings {
     AudioSettings {
         volume: 0.42,
         muted: true,
-        speed: 1.2,
         repeat_mode: RepeatMode::All,
         shuffle: true,
         replay_gain: ReplayGainMode::Album,
@@ -366,12 +478,10 @@ fn preferences_and_resume_persist_and_validate_positions() {
     assert_eq!(db.load_resume_state().unwrap(), None);
     db.save_audio_settings(&AudioSettings {
         volume: f64::NAN,
-        speed: 3.0,
         ..settings
     })
     .unwrap();
     assert_eq!(db.load_audio_settings().unwrap().volume, 1.0);
-    assert_eq!(db.load_audio_settings().unwrap().speed, 2.0);
 }
 
 fn verify_favorites(store: &dyn UserDataStore) {
@@ -474,38 +584,6 @@ fn verify_playlists(store: &dyn UserDataStore) {
     );
 }
 
-fn verify_bookmarks(store: &dyn UserDataStore) {
-    let a = Bookmark {
-        id: "a".into(),
-        source_key: "drive:shared".into(),
-        track_id: "shared".into(),
-        position_secs: 25.0,
-        label: "Bridge".into(),
-        created_at: 2,
-    };
-    let b = Bookmark {
-        id: "b".into(),
-        source_key: "local:shared".into(),
-        created_at: 3,
-        ..a.clone()
-    };
-    store.add_bookmark(&a).unwrap();
-    assert!(store.add_bookmark(&a).is_err());
-    store.add_bookmark(&b).unwrap();
-    assert!(store
-        .add_bookmark(&Bookmark {
-            id: "bad".into(),
-            position_secs: -1.0,
-            ..b.clone()
-        })
-        .is_err());
-    assert_eq!(store.list_bookmarks(None).unwrap(), [b.clone(), a.clone()]);
-    assert_eq!(store.list_bookmarks(Some("drive:shared")).unwrap(), [a]);
-    assert!(store.delete_bookmark("a").unwrap());
-    assert!(!store.delete_bookmark("a").unwrap());
-    assert_eq!(store.list_bookmarks(None).unwrap(), [b]);
-}
-
 fn verify_artwork_cache(store: &dyn UserDataStore) {
     let item = vec![0xA5; ARTWORK_CACHE_BYTES / 2];
     store
@@ -548,7 +626,6 @@ fn sqlite_user_data_contract_and_lru() {
     let db = DeviceDatabase::open(profile.path()).unwrap();
     verify_favorites(&db);
     verify_playlists(&db);
-    verify_bookmarks(&db);
     verify_artwork_cache(&db);
     drop(db);
     let db = DeviceDatabase::open(profile.path()).unwrap();
@@ -557,7 +634,6 @@ fn sqlite_user_data_contract_and_lru() {
         db.get_playlist("q").unwrap().unwrap().items,
         [playlist_item("a")]
     );
-    assert_eq!(db.list_bookmarks(None).unwrap()[0].id, "b");
     assert_eq!(
         db.get_cached_artwork("a", 16).unwrap(),
         Some(("image/webp".into(), b"new".to_vec()))
@@ -569,7 +645,6 @@ fn in_memory_user_data_matches_sqlite_contract() {
     let store = InMemoryUserDataStore::default();
     verify_favorites(&store);
     verify_playlists(&store);
-    verify_bookmarks(&store);
     verify_artwork_cache(&store);
     assert_eq!(
         store.load_audio_settings().unwrap(),
@@ -646,7 +721,7 @@ fn stats_count_source_keys_use_utc_days_and_track_a_streak() {
         .unwrap();
     db.checkpoint("b1", "local:b", &b, 18 * day, 800).unwrap();
 
-    let stats = db.stats_at(Some(3), 1, 19).unwrap();
+    let stats = db.stats_at(Some(3), 1, 19, true).unwrap();
     assert_eq!(stats.period_days, Some(3));
     assert_eq!(
         (
@@ -665,18 +740,31 @@ fn stats_count_source_keys_use_utc_days_and_track_a_streak() {
     assert_eq!(stats.top_artists[0].artist, "Lead");
     assert_eq!(stats.top_albums[0].artist.as_deref(), Some("Band"));
     assert_eq!(stats.top_albums[0].play_count, 3);
+    let metrics = stats.track_metrics.as_ref().unwrap();
+    assert_eq!(metrics.len(), 2);
+    assert_eq!(metrics["drive:a"].play_count, 2);
+    assert_eq!(metrics["drive:a"].last_played_at, 18 * day - 1);
+    assert_eq!(metrics["local:b"].total_ms, 800);
+    assert!(!metrics.contains_key("local:c"));
     let daily: Vec<_> = stats
         .daily_activity
         .iter()
         .map(|row| (row.date.as_str(), row.sessions, row.total_ms))
         .collect();
     assert_eq!(daily, [("1970-01-18", 2, 1200), ("1970-01-19", 1, 800)]);
-    assert_eq!(db.stats_at(Some(1), 1, 19).unwrap().streak_days, 2);
-    assert_eq!(db.stats_at(None, 1, 18).unwrap().streak_days, 2);
-    assert_eq!(db.stats_at(None, 1, 20).unwrap().streak_days, 0);
-    assert_eq!(db.stats(None, 20).unwrap().total_sessions, 4);
-    assert_eq!(db.stats_at(Some(0), 20, 19).unwrap().total_sessions, 0);
-    assert!(db.stats_at(None, 0, 19).unwrap().top_tracks.is_empty());
+    assert_eq!(db.stats_at(Some(1), 1, 19, false).unwrap().streak_days, 2);
+    assert_eq!(db.stats_at(None, 1, 18, false).unwrap().streak_days, 2);
+    assert_eq!(db.stats_at(None, 1, 20, false).unwrap().streak_days, 0);
+    assert_eq!(db.stats(None, 20, false).unwrap().total_sessions, 4);
+    assert_eq!(
+        db.stats_at(Some(0), 20, 19, false).unwrap().total_sessions,
+        0
+    );
+    assert!(db
+        .stats_at(None, 0, 19, false)
+        .unwrap()
+        .top_tracks
+        .is_empty());
     assert_eq!(
         db.track_play_counts().unwrap()["drive:a"],
         (2, 1200, 18 * day - 1)
@@ -688,9 +776,13 @@ fn stats_count_source_keys_use_utc_days_and_track_a_streak() {
         db.track_play_counts().unwrap()["drive:a"],
         (1, 100, 17 * day)
     );
-    assert_eq!(db.clear_history().unwrap(), 3);
-    assert_eq!(db.clear_history().unwrap(), 0);
+    for entry in db.history(0, 10).unwrap().entries {
+        assert!(db.delete_session(&entry.session_id).unwrap());
+    }
     assert!(db.track_play_counts().unwrap().is_empty());
     assert_eq!(db.history(0, 1).unwrap(), ListeningHistory::default());
-    assert_eq!(db.stats_at(None, 10, 19).unwrap(), Default::default());
+    assert_eq!(
+        db.stats_at(None, 10, 19, false).unwrap(),
+        Default::default()
+    );
 }

@@ -18,6 +18,7 @@ const AUTH_ENDPOINT: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
 const REVOKE_ENDPOINT: &str = "https://oauth2.googleapis.com/revoke";
 pub(super) const SCOPE: &str = "https://www.googleapis.com/auth/drive";
+pub(super) const PERSONAL_SCOPE: &str = "https://www.googleapis.com/auth/drive.appdata";
 const UNREACHABLE: &str = "Не удалось связаться с Google. Проверьте доступ к сети.";
 
 #[derive(Deserialize, Serialize)]
@@ -75,7 +76,14 @@ impl Authorization {
             ("client_id", client.client_id.as_str()),
             ("redirect_uri", redirect_uri),
             ("response_type", "code"),
-            ("scope", SCOPE),
+            (
+                "scope",
+                concat!(
+                    "https://www.googleapis.com/auth/drive",
+                    " ",
+                    "https://www.googleapis.com/auth/drive.appdata"
+                ),
+            ),
             ("access_type", "offline"),
             ("prompt", "consent"),
             ("state", &state),
@@ -204,7 +212,7 @@ pub(super) struct TokenResponse {
     expires_in: u64,
     token_type: String,
     refresh_token: Option<String>,
-    scope: Option<String>,
+    pub(super) scope: Option<String>,
 }
 
 impl TokenResponse {

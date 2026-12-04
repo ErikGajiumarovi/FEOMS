@@ -6,17 +6,18 @@ pub mod listening;
 pub mod playback;
 pub mod ports;
 pub mod store;
+pub mod user_sync;
 
 use crate::domain::{
-    AlbumSummary, ArtistSummary, AudioSettings, Bookmark, DriveFolder, GenreSummary, Library,
-    LibraryPage, LibrarySortBy, ListeningStats, M3uExport, M3uImportReport, Phase, Playback,
+    AlbumSummary, ArtistSummary, AudioSettings, DriveFolder, GenreSummary, Library, LibraryPage,
+    LibrarySortBy, ListeningStats, M3uExport, M3uImportReport, Phase, Playback,
     PlaybackContextKind, Playlist, PlaylistSummary, QueueInsertPosition, QueueState, RepeatMode,
     ReplayGainMode, SmartPlaylistKind, SortDirection, StorageInfo, Track, TrackArtwork,
     TrackLyrics,
 };
 use drive::{AuthStatus, Drive, DriveItem, DriveStatus, SyncMode, SyncResult, UploadReport};
 use listening::{ListeningHistory, ListeningStore};
-use playback::{PlaybackEvent, Transport};
+use playback::{load_library_resume, PlaybackEvent, Transport};
 use ports::{Audio, Collection, MediaInspector, NoMediaInspector};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -55,12 +56,21 @@ pub enum Command {
     DriveSync {
         folder: Option<String>,
     },
+    PersonalSyncStatus,
+    PersonalSyncPreview,
+    PersonalSyncEnable {
+        account: String,
+        import: bool,
+    },
+    PersonalSyncDisable,
+    PersonalSyncNow,
+    PersonalSyncSnapshot,
+    PersonalSyncRecover {
+        account: String,
+    },
+    PersonalSyncDevices,
     Library,
     Revision,
-    SetFolder {
-        path: PathBuf,
-    },
-    Refresh,
     State,
     Play {
         id: String,
@@ -90,10 +100,10 @@ pub enum Command {
         start_track_id: Option<String>,
     },
     ResumeLastPlayback,
-    GetAudioSettings,
-    SetPlaybackSpeed {
-        speed: f64,
+    ResumePersonalDevice {
+        installation: String,
     },
+    GetAudioSettings,
     SetRepeatMode {
         mode: RepeatMode,
     },
@@ -108,17 +118,6 @@ pub enum Command {
         preset: String,
         bands: Option<[f32; 10]>,
     },
-    SetAbLoop {
-        start_secs: Option<f64>,
-        end_secs: Option<f64>,
-    },
-    ClearAbLoop,
-    SetSleepTimer {
-        minutes: Option<u32>,
-        #[serde(default)]
-        after_current_track: bool,
-    },
-    CancelSleepTimer,
     GetQueue,
     QueueAdd {
         track_ids: Vec<String>,
@@ -158,6 +157,7 @@ pub enum Command {
     },
     ToggleFavorite {
         track_id: String,
+        request_id: Option<String>,
     },
     ListPlaylists,
     GetPlaylist {
@@ -213,6 +213,14 @@ pub enum Command {
         kind: SmartPlaylistKind,
     },
     ListAlbums,
+    GetAlbumTracks {
+        id: String,
+    },
+    SetAlbumTrack {
+        id: String,
+        track_id: String,
+        included: bool,
+    },
     ListArtists,
     ListGenres,
     LibraryQuery {
@@ -228,6 +236,7 @@ pub enum Command {
         sort_dir: Option<SortDirection>,
         offset: Option<u32>,
         limit: Option<u32>,
+        around_track_id: Option<String>,
     },
     PlayLibraryQuery {
         query: Option<String>,
@@ -250,17 +259,6 @@ pub enum Command {
     GetTrackLyrics {
         id: String,
     },
-    ListBookmarks {
-        track_id: Option<String>,
-    },
-    AddBookmark {
-        track_id: String,
-        position_secs: f64,
-        label: String,
-    },
-    DeleteBookmark {
-        id: String,
-    },
     ListeningHistory {
         offset: Option<u32>,
         limit: Option<u32>,
@@ -270,11 +268,11 @@ pub enum Command {
     ListeningStats {
         days: Option<u32>,
         limit: Option<u32>,
+        include_track_metrics: Option<bool>,
     },
     DeleteHistoryEntry {
         session_id: String,
     },
-    ClearListeningHistory,
     GetStorageInfo,
 }
 
@@ -284,6 +282,9 @@ pub enum Reply {
     Scheduled(bool),
     IsMobile(bool),
     DriveStatus(DriveStatus),
+    PersonalSyncStatus(user_sync::Status),
+    PersonalSyncPreview(user_sync::ImportPreview),
+    PersonalSyncDevices(Vec<user_sync::DeviceResume>),
     DriveDownloads(drive::DownloadPage),
     AuthStatus(AuthStatus),
     Folder(DriveItem),
@@ -307,10 +308,7 @@ pub enum Reply {
     LibraryPage(LibraryPage),
     TrackArtwork(TrackArtwork),
     TrackLyrics(Option<TrackLyrics>),
-    Bookmarks(Vec<Bookmark>),
-    Bookmark(Bookmark),
     Deleted(bool),
-    Cleared(u64),
     ListeningStats(ListeningStats),
     StorageInfo(StorageInfo),
 }
@@ -342,7 +340,6 @@ struct SyncWake {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ActiveSource {
     Unset,
-    Local(PathBuf),
     Drive { folder_id: String, root: PathBuf },
 }
 
@@ -422,6 +419,7 @@ pub struct Service {
     scan_lock: Mutex<()>,
     enrichment_attempted: AtomicBool,
     drive: Option<Drive>,
+    personal_sync: Option<Arc<dyn user_sync::Store>>,
     drive_action: Mutex<()>,
     telemetry: Mutex<SyncTelemetry>,
     cancel: Arc<AtomicBool>,
@@ -447,8 +445,6 @@ fn active_source_of(library: &Library) -> ActiveSource {
             folder_id: drive.id.clone(),
             root: root.clone(),
         }
-    } else if let Some(path) = &library.folder {
-        ActiveSource::Local(path.clone())
     } else {
         ActiveSource::Unset
     }
@@ -495,12 +491,17 @@ impl Service {
         if library.folder.is_none() && library.tracks.is_empty() {
             user_data.set_meta(METADATA_INDEX_KEY, METADATA_INDEX_VERSION)?;
         }
-        let settings = user_data.load_audio_settings()?.sanitized();
-        audio.set_volume(settings.volume)?;
-        audio.set_muted(settings.muted)?;
-        audio.set_speed(settings.speed)?;
+        let mut settings = user_data.load_audio_settings()?.sanitized();
+        if audio.supports_app_volume() {
+            audio.set_volume(settings.volume)?;
+            audio.set_muted(settings.muted)?;
+        } else {
+            settings.volume = 1.0;
+            settings.muted = false;
+        }
         audio.set_audio_dsp(0.0, &settings.equalizer)?;
-        let transport = Transport::new(&library, settings.shuffle, user_data.load_resume_state()?);
+        let resume = load_library_resume(user_data.as_ref(), &library)?;
+        let transport = Transport::new(&library, settings.shuffle, resume);
         Ok(Self {
             collection,
             history,
@@ -517,6 +518,7 @@ impl Service {
             scan_lock: Mutex::new(()),
             enrichment_attempted: AtomicBool::new(false),
             drive,
+            personal_sync: None,
             drive_action: Mutex::new(()),
             telemetry: Mutex::new(SyncTelemetry::default()),
             cancel: Arc::new(AtomicBool::new(false)),
@@ -526,6 +528,11 @@ impl Service {
 
     pub fn with_media_inspector(mut self, media: Arc<dyn MediaInspector>) -> Self {
         self.media = media;
+        self
+    }
+
+    pub fn with_personal_sync(mut self, store: Arc<dyn user_sync::Store>) -> Self {
+        self.personal_sync = Some(store);
         self
     }
 
@@ -619,14 +626,12 @@ impl Service {
         if !auth.connected || auth.needs_reconnect {
             return;
         }
+        self.background_personal_sync(drive);
         let source = match lock(&self.session) {
             Ok(session) => active_source_of(&session.library),
             Err(_) => return,
         };
-        // While a local folder is selected, reconcile the dedicated Drive cache
-        // without publishing it over the active library.
         let target_folder = match source {
-            ActiveSource::Local(_) => None,
             ActiveSource::Drive { folder_id, root } => {
                 match drive.remote.account_matches(&root) {
                     Ok(true) => Some(folder_id),
@@ -652,8 +657,7 @@ impl Service {
                 }
             },
         };
-        if let Err(err) =
-            self.sync_drive_locked(folder_id, SyncMode::Background, None, account_switched)
+        if let Err(err) = self.sync_drive_locked(folder_id, SyncMode::Background, account_switched)
         {
             self.record_sync_error(err);
         }
@@ -696,15 +700,37 @@ impl Service {
                     mobile: cfg!(mobile),
                 }))
             }
+            Command::PersonalSyncStatus
+            | Command::PersonalSyncPreview
+            | Command::PersonalSyncEnable { .. }
+            | Command::PersonalSyncDisable
+            | Command::PersonalSyncNow
+            | Command::PersonalSyncSnapshot
+            | Command::PersonalSyncRecover { .. }
+            | Command::PersonalSyncDevices => self.personal_sync_command(command),
             Command::DriveConnect | Command::DriveDisconnect => {
                 let action = self.begin_drive_action()?;
                 let guard = TelemetryGuard::enter(&self.telemetry, true, false);
                 let auth = &self.drive()?.auth;
                 let connecting = matches!(command, Command::DriveConnect);
                 let state = if connecting {
+                    let previous = if let Some(store) = self.personal_sync.as_deref() {
+                        let previous = store.active_account()?;
+                        if previous.is_some() {
+                            self.change_personal_profile(|| store.disable())?;
+                        }
+                        previous.map(|account| (store, account))
+                    } else {
+                        None
+                    };
                     let status = auth.connect()?;
                     if status.connected {
                         self.clear_sync_error();
+                        if let Some((store, account)) = previous {
+                            if self.drive()?.remote.authenticated_account_key()? == account {
+                                self.change_personal_profile(|| store.enable(&account, false))?;
+                            }
+                        }
                     }
                     status
                 } else {
@@ -728,9 +754,8 @@ impl Service {
             Command::DriveEnsureFolder => {
                 let _action = self.begin_drive_action()?;
                 let _guard = TelemetryGuard::enter(&self.telemetry, true, true);
-                let previous = active_source_of(&lock(&self.session)?.library);
                 let item = self.drive()?.remote.ensure_writable_folder()?;
-                self.sync_drive_locked(item.id.clone(), SyncMode::Full, Some(&previous), true)?;
+                self.sync_drive_locked(item.id.clone(), SyncMode::Full, true)?;
                 Ok(Reply::Folder(item))
             }
             Command::DriveUpload { paths } => {
@@ -745,13 +770,11 @@ impl Service {
                     let try_publish = match &source {
                         ActiveSource::Unset => true,
                         ActiveSource::Drive { folder_id, .. } => *folder_id == report.folder_id,
-                        ActiveSource::Local(_) => false,
                     };
                     if try_publish {
                         match self.sync_drive_locked(
                             report.folder_id.clone(),
                             SyncMode::Full,
-                            None,
                             false,
                         ) {
                             Ok((_, published)) => {
@@ -764,8 +787,7 @@ impl Service {
                             }
                         }
                     } else {
-                        // Keep the desktop user's active local library untouched while still caching
-                        // the uploaded files in Drive's private cache (reusing its committed baseline).
+                        // Keep the selected Drive collection while caching the upload folder.
                         match self.drive()?.remote.sync(
                             &report.folder_id,
                             None,
@@ -813,14 +835,9 @@ impl Service {
                         _ => self.drive()?.remote.ensure_writable_folder()?.id,
                     },
                 };
-                self.sync_drive_locked(target, SyncMode::Full, Some(&previous), true)
+                self.sync_drive_locked(target, SyncMode::Full, true)
                     .map(|(reply, _)| reply)
             }
-            Command::SetFolder { .. } if cfg!(mobile) => {
-                Err("На мобильном устройстве выберите музыку в Google Drive.".into())
-            }
-            Command::SetFolder { path } => self.reindex(Some(path)),
-            Command::Refresh => self.reindex(None),
             Command::Library => Ok(Reply::Library(Arc::clone(&lock(&self.session)?.library))),
             Command::Revision => Ok(Reply::Revision(lock(&self.session)?.revision)),
             Command::State
@@ -834,6 +851,7 @@ impl Service {
             | Command::TogglePlayback
             | Command::Resume
             | Command::ResumeLastPlayback
+            | Command::ResumePersonalDevice { .. }
             | Command::Stop
             | Command::Next
             | Command::Previous
@@ -841,15 +859,10 @@ impl Service {
             | Command::GetAudioSettings
             | Command::SetVolume { .. }
             | Command::SetMuted { .. }
-            | Command::SetPlaybackSpeed { .. }
             | Command::SetRepeatMode { .. }
             | Command::SetShuffle { .. }
             | Command::SetReplayGain { .. }
-            | Command::SetEqualizer { .. }
-            | Command::SetAbLoop { .. }
-            | Command::ClearAbLoop
-            | Command::SetSleepTimer { .. }
-            | Command::CancelSleepTimer => self.playback_command(command),
+            | Command::SetEqualizer { .. } => self.playback_command(command),
             other => self.catalog_command(other),
         }
     }
@@ -897,16 +910,10 @@ impl Service {
         }
     }
 
-    /// Runs Drive diff sync while caller already holds `drive_action`.
-    /// Network work executes outside `scan_lock` and `session`; source ownership is
-    /// re-verified under `scan_lock` before publishing so an explicit local switch
-    /// made during a background or follow-up transfer is never clobbered.
-    /// Returns `(reply, published_to_library)`.
     fn sync_drive_locked(
         &self,
         folder: String,
         mode: SyncMode,
-        explicitly_selected_from: Option<&ActiveSource>,
         allow_switch_drive_folder: bool,
     ) -> Result<(Reply, bool), String> {
         let initial_source = active_source_of(&lock(&self.session)?.library);
@@ -927,11 +934,9 @@ impl Service {
             ActiveSource::Drive { folder_id, .. } => {
                 *folder_id == snapshot.folder_id || allow_switch_drive_folder
             }
-            ActiveSource::Local(_) => explicitly_selected_from == Some(&current_source),
         };
         if !compatible {
-            // User switched sources while this sync was in flight; commit the Drive cache
-            // baseline without overwriting the active library.
+            // Keep the selected Drive collection when refreshing another folder.
             let keep = self.active_playing_roots();
             self.drive()?.remote.published(
                 &snapshot.root,
@@ -983,24 +988,9 @@ impl Service {
         Ok((reply, true))
     }
 
-    fn reindex(&self, requested: Option<PathBuf>) -> Result<Reply, String> {
-        // Serialize folder changes, but keep transport controls available during a scan.
-        let _scan = lock(&self.scan_lock)?;
-        let folder = match requested {
-            Some(path) => path,
-            None => lock(&self.session)?
-                .library
-                .folder
-                .clone()
-                .ok_or("Выберите папку с музыкой.")?,
-        };
-        let mut library = self.collection.scan(&folder)?;
-        {
-            let session = lock(&self.session)?;
-            if session.library.folder == library.folder {
-                library.drive = session.library.drive.clone();
-            }
-        }
+    #[cfg(test)]
+    fn replace_test_collection(&self, root: impl AsRef<std::path::Path>) -> Result<Reply, String> {
+        let library = self.collection.scan(root.as_ref())?;
         self.publish(library)
     }
 
@@ -1227,6 +1217,7 @@ mod tests {
         identities: Arc<Mutex<TrackIdentityMap>>,
         published_calls: Arc<Mutex<Vec<PublishedCall>>>,
         upload_report: Arc<Mutex<Option<UploadReport>>>,
+        authenticated_key: Result<String, String>,
     }
 
     impl FakeRemote {
@@ -1244,6 +1235,7 @@ mod tests {
                 identities,
                 published_calls,
                 upload_report,
+                authenticated_key: Err("account identity unavailable".into()),
             }
         }
     }
@@ -1304,6 +1296,9 @@ mod tests {
         fn account_matches(&self, _: &Path) -> Result<bool, String> {
             Ok(self.account_matches_value.load(Ordering::SeqCst))
         }
+        fn authenticated_account_key(&self) -> Result<String, String> {
+            self.authenticated_key.clone()
+        }
         fn track_identity(&self, root: &Path, track_id: &str) -> Option<(String, String)> {
             self.identities
                 .lock()
@@ -1328,6 +1323,105 @@ mod tests {
             duration_secs: Some(120.0),
             ..Track::default()
         }
+    }
+
+    #[test]
+    fn authorizing_media_without_appdata_only_restores_a_confirmed_owner() {
+        use crate::application::user_sync::Store;
+
+        let account = user_sync::digest(b"A");
+        for key in [
+            Ok(account.clone()),
+            Ok(user_sync::digest(b"B")),
+            Err("offline".into()),
+        ] {
+            let matched = key.as_ref().is_ok_and(|key| key == &account);
+            let expected_error = key.is_err();
+            let dir = tempfile::tempdir().unwrap();
+            let db = Arc::new(crate::DeviceDatabase::open(dir.path()).unwrap());
+            db.enable(&account, false).unwrap();
+            let mut remote = FakeRemote::new(
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+            );
+            remote.authenticated_key = key;
+            let service = Service::with_stores(
+                Box::new(FakeCollection {
+                    initial: Library::default(),
+                    scans: Default::default(),
+                    fail_save: Default::default(),
+                    tracks_by_root: Default::default(),
+                }),
+                Box::new(FakeAudio::default()),
+                Some(Drive {
+                    remote: Box::new(remote),
+                    auth: Arc::new(FakeAuth(AuthStatus {
+                        configured: true,
+                        connected: true,
+                        needs_reconnect: false,
+                    })),
+                }),
+                db.clone(),
+                db.clone(),
+            )
+            .unwrap()
+            .with_personal_sync(db.clone());
+            assert_eq!(
+                service.execute(Command::DriveConnect).is_err(),
+                expected_error
+            );
+            assert_eq!(
+                db.active_account().unwrap(),
+                matched.then(|| account.clone())
+            );
+        }
+    }
+
+    #[test]
+    fn startup_restores_the_local_library_resume_with_a_shared_profile_selected() {
+        use crate::application::user_sync::Store;
+        use crate::domain::ResumeState;
+
+        let dir = tempfile::tempdir().unwrap();
+        let account = user_sync::digest(b"A");
+        let library = Library {
+            folder: Some(dir.path().to_owned()),
+            tracks: vec![track("a.flac", "A")],
+            ..Library::default()
+        };
+        let source_key =
+            playback::track_source_key(&playback::source_prefix(&library, dir.path()), "a.flac");
+        let db = crate::DeviceDatabase::open(dir.path()).unwrap();
+        db.enable(&account, false).unwrap();
+        db.save_resume_state(Some(&ResumeState {
+            source_key,
+            track_id: "a.flac".into(),
+            position_secs: 25.0,
+            updated_at: 1,
+        }))
+        .unwrap();
+        drop(db);
+        let db = Arc::new(crate::DeviceDatabase::open(dir.path()).unwrap());
+        let service = Service::with_stores(
+            Box::new(FakeCollection {
+                initial: library,
+                scans: Default::default(),
+                fail_save: Default::default(),
+                tracks_by_root: Default::default(),
+            }),
+            Box::new(FakeAudio::default()),
+            None,
+            db.clone(),
+            db.clone(),
+        )
+        .unwrap();
+        let Reply::Playback(playback) = service.execute(Command::State).unwrap() else {
+            panic!("expected playback");
+        };
+        assert_eq!(playback.last_track_id.as_deref(), Some("a.flac"));
+        assert_eq!(playback.last_position_secs, Some(25.0));
     }
 
     #[test]
@@ -1693,18 +1787,18 @@ mod tests {
     }
 
     #[test]
-    fn local_desktop_folder_survives_background_sync_and_drive_upload() {
-        let local = PathBuf::from("/tmp/feoms-local-music");
+    fn selected_drive_folder_survives_background_sync_and_upload_to_feoms() {
+        let selected = PathBuf::from("/tmp/feoms-selected-drive-music");
         let drive_gen = PathBuf::from("/tmp/feoms-drive-g1");
         let scans = Arc::new(AtomicUsize::new(0));
         let next_sync = Arc::new(Mutex::new(Some(SyncResult {
-            root: drive_gen.clone(),
-            folder_id: "feoms-id".into(),
-            folder_name: "FEOMS".into(),
-            downloaded: 1,
-            reused: 0,
+            root: selected.clone(),
+            folder_id: "selected-id".into(),
+            folder_name: "Selected Drive folder".into(),
+            downloaded: 0,
+            reused: 1,
             removed: 0,
-            changed: true,
+            changed: false,
             commit_cursor: Some("tok-up".into()),
         })));
         let upload_report = Arc::new(Mutex::new(Some(UploadReport {
@@ -1723,9 +1817,15 @@ mod tests {
             sync_error: None,
         })));
         let initial = Library {
-            drive: None,
-            folder: Some(local.clone()),
-            tracks: vec![track("local.flac", "Local")],
+            drive: Some(DriveFolder {
+                id: "selected-id".into(),
+                name: "Selected Drive folder".into(),
+                downloaded: 0,
+                reused: 1,
+                removed: 0,
+            }),
+            folder: Some(selected.clone()),
+            tracks: vec![track("same.flac", "Selected")],
             skipped: 0,
         };
         let service = Service::new(
@@ -1752,7 +1852,7 @@ mod tests {
         )
         .unwrap();
 
-        // A background tick downloads into the dedicated Drive cache while the local folder stays active.
+        // An unchanged selected Drive collection does not need reindexing.
         service
             .user_data
             .set_meta(METADATA_INDEX_KEY, METADATA_INDEX_VERSION)
@@ -1772,7 +1872,7 @@ mod tests {
             commit_cursor: Some("tok-after-upload".into()),
         });
 
-        // Explicit DriveUpload while local folder is active uploads & caches Drive without clobbering local.
+        // Uploading to FEOMS caches the upload without switching the selected collection.
         let reply = service
             .execute(Command::DriveUpload {
                 paths: vec![PathBuf::from("/tmp/new.flac")],
@@ -1788,8 +1888,8 @@ mod tests {
         }
         match service.execute(Command::Library).unwrap() {
             Reply::Library(lib) => {
-                assert!(lib.drive.is_none());
-                assert_eq!(lib.folder.as_ref(), Some(&local));
+                assert_eq!(lib.drive.as_ref().unwrap().id, "selected-id");
+                assert_eq!(lib.folder.as_ref(), Some(&selected));
             }
             _ => panic!("expected library"),
         }

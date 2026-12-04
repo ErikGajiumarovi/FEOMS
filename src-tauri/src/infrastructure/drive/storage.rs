@@ -857,7 +857,7 @@ impl MediaHasher {
                     Err(error) => return Err(storage_error(error)),
                 };
                 let (saved, rest) = bytes.split_at(written);
-                self.md5.update(saved);
+                md5::Digest::update(&mut self.md5, saved);
                 self.sha256.update(saved);
                 remaining -= written as u64;
                 report(expected - remaining);
@@ -872,7 +872,7 @@ impl MediaHasher {
 
     fn finish(self) -> Hashes {
         Hashes {
-            md5: hex::encode(self.md5.finalize()),
+            md5: hex::encode(md5::Digest::finalize(self.md5)),
             sha256: hex::encode(self.sha256.finalize()),
         }
     }

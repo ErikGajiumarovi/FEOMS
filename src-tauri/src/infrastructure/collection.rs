@@ -17,6 +17,19 @@ pub(super) fn read_legacy_index(profile: &Path) -> Result<Library, String> {
     }
 }
 
+pub(super) fn remove_local_legacy_index(profile: &Path) -> Result<(), String> {
+    // A stale or damaged legacy index must not prevent opening an upgraded database.
+    if read_legacy_index(profile).is_ok_and(|index| index.drive.is_none() && index.folder.is_some())
+    {
+        match fs::remove_file(profile.join("library.json")) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn relative_drive_root(folder: Option<&Path>) -> Result<PathBuf, String> {
     let path = folder.ok_or("В индексе отсутствует путь к музыке.")?;
     if !path.starts_with("drive") || !path.components().all(|c| matches!(c, Component::Normal(_))) {

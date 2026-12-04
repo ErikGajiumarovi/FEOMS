@@ -568,6 +568,15 @@ mod tests {
             ),
             page
         );
+        let locate = json!({"query":"band","offset":0,"limit":1,"around_track_id":THIRD});
+        assert_eq!(app.tool("get_library", locate.clone()), page);
+        assert_eq!(app.command("library_query", locate), page);
+        let excluded = app.tool(
+            "get_library",
+            json!({"query":"band","offset":0,"limit":1,"around_track_id":SECOND}),
+        );
+        assert_eq!(excluded["offset"], 0);
+        assert_ne!(excluded["tracks"][0]["id"], SECOND);
         for version in [mcp::LATEST, "2025-06-18", mcp::MARCH] {
             let response = app.rpc(version, tool_call("get_library", args.clone()));
             let content: Value =
@@ -636,12 +645,7 @@ mod tests {
             Ok(Some(("image/png".into(), vec![1, 2, 3, 4])))
         }
 
-        fn extract_lyrics(
-            &self,
-            _: &Path,
-            _: &Path,
-            _: bool,
-        ) -> Result<Option<TrackLyrics>, String> {
+        fn extract_lyrics(&self, _: &Path, _: &Path) -> Result<Option<TrackLyrics>, String> {
             Ok(Some(TrackLyrics {
                 track_id: String::new(),
                 synced: false,
@@ -720,7 +724,8 @@ mod tests {
                     Arc::new(db.clone()),
                 )
                 .unwrap()
-                .with_media_inspector(Arc::new(TestMedia)),
+                .with_media_inspector(Arc::new(TestMedia))
+                .with_personal_sync(Arc::new(db.clone())),
             );
             let server = start(service.clone(), dir.path()).unwrap();
             let connection = super::super::discovery::read(dir.path()).unwrap();
@@ -933,7 +938,6 @@ mod tests {
             5.0
         );
 
-        app.tool("set_playback_speed", json!({"speed":1.25}));
         app.tool("set_repeat_mode", json!({"mode":"all"}));
         app.tool("set_shuffle", json!({"enabled":true}));
         app.tool("set_replay_gain", json!({"mode":"album"}));
@@ -944,7 +948,6 @@ mod tests {
         );
         let settings = app.resource("feoms://audio-settings", "get_audio_settings");
         assert_eq!(app.tool("get_audio_settings", json!({})), settings);
-        assert_eq!(settings["speed"], 1.25);
         assert_eq!(settings["repeat_mode"], "all");
         assert_eq!(settings["shuffle"], true);
         assert_eq!(settings["replay_gain"], "album");
@@ -955,22 +958,6 @@ mod tests {
         );
         app.command("set_shuffle", json!({"enabled":false}));
         assert_eq!(app.tool("get_audio_settings", json!({}))["shuffle"], false);
-
-        app.tool("set_ab_loop", json!({"start_secs":2.0}));
-        app.tool("set_ab_loop", json!({"end_secs":10.0}));
-        assert_eq!(
-            app.command("state", json!({}))["ab_loop"],
-            json!({"start_secs":2.0,"end_secs":10.0})
-        );
-        app.command("clear_ab_loop", json!({}));
-        assert!(app.tool("get_playback_state", json!({}))["ab_loop"].is_null());
-        assert!(app.tool("clear_ab_loop", json!({}))["ab_loop"].is_null());
-        app.tool("set_sleep_timer", json!({"after_current_track":true}));
-        assert_eq!(
-            app.command("state", json!({}))["sleep_timer"]["after_current_track"],
-            true
-        );
-        assert!(app.tool("cancel_sleep_timer", json!({}))["sleep_timer"].is_null());
 
         assert_eq!(
             app.tool("set_favorite", json!({"track_id":THIRD,"favorite":true}))["value"],
@@ -984,13 +971,34 @@ mod tests {
             app.tool("get_smart_playlist", json!({"kind":"favorites"}))["value"],
             favorites
         );
+        let albums = app.tool("list_albums", json!({}));
+        let personal = &albums["value"][0];
+        assert_eq!(personal["title"], "Избранное");
+        assert_eq!(personal["track_count"], 1);
+        assert_eq!(albums["value"][1]["title"], "Ёлки Café");
+        let album = json!({"id":personal["key"]});
         assert_eq!(
-            app.tool("toggle_favorite", json!({"track_id":THIRD}))["value"],
-            false
+            app.tool("get_album_tracks", album.clone())["value"],
+            favorites
+        );
+        assert_eq!(app.command("get_album_tracks", album), favorites);
+        let playing = app.tool("play_context", json!({"kind":"album","id":personal["key"]}));
+        assert_eq!(playing["context_name"], "Избранное");
+        assert_eq!(
+            app.command("get_queue", json!({}))["context_tracks"],
+            json!([THIRD])
         );
         assert_eq!(
-            app.tool("list_albums", json!({}))["value"][0]["title"],
-            "Ёлки Café"
+            app.tool(
+                "set_album_track",
+                json!({"id":personal["key"],"track_id":THIRD,"included":false})
+            )["value"],
+            false
+        );
+        assert_eq!(app.command("state", json!({}))["is_favorite"], false);
+        assert_eq!(
+            app.tool("list_albums", json!({}))["value"][0]["track_count"],
+            0
         );
         assert_eq!(
             app.tool("list_artists", json!({}))["value"]
@@ -1003,21 +1011,6 @@ mod tests {
             app.tool("list_genres", json!({}))["value"][0]["name"],
             "Electronic"
         );
-
-        let bookmark = app.tool(
-            "add_bookmark",
-            json!({"track_id":THIRD,"position_secs":3.0,"label":"Verse"}),
-        );
-        assert_eq!(
-            app.command("list_bookmarks", json!({"track_id":THIRD}))[0],
-            bookmark
-        );
-        assert_eq!(
-            app.tool("list_bookmarks", json!({"track_id":THIRD}))["value"][0],
-            bookmark
-        );
-        app.tool("delete_bookmark", json!({"id":bookmark["id"]}));
-        assert_eq!(app.command("list_bookmarks", json!({})), json!([]));
 
         let artwork = app.tool("get_track_artwork", json!({"id":THIRD}));
         assert_eq!(artwork["available"], true);
@@ -1049,15 +1042,20 @@ mod tests {
 
     #[test]
     fn mcp_history_filters_and_mutations_use_the_device_history() {
+        use sha2::{Digest, Sha256};
+
         let app = McpFixture::new();
         let library = app.command("library", json!({}));
+        let folder = std::path::Path::new(library["folder"].as_str().unwrap());
+        let source_hash = hex::encode(Sha256::digest(folder.as_os_str().as_encoded_bytes()));
         for (id, milliseconds, track) in [
             ("first", 1000, &library["tracks"][0]),
             ("second", 2000, &library["tracks"][1]),
         ] {
             let track: Track = serde_json::from_value(track.clone()).unwrap();
+            let source_key = format!("local:{source_hash}/{}", track.id);
             app.db
-                .checkpoint(id, &track.id, &track, 1_700_000_000, milliseconds)
+                .checkpoint(id, &source_key, &track, 1_700_000_000, milliseconds)
                 .unwrap();
         }
         let history = app.tool(
@@ -1070,6 +1068,15 @@ mod tests {
         assert_eq!(stats["total_ms"], 3000);
         assert_eq!(stats["total_sessions"], 2);
         assert_eq!(stats, app.tool("get_listening_stats", json!({})));
+        assert!(stats.get("track_metrics").is_none());
+        let metrics = json!({"include_track_metrics":true,"limit":1});
+        let expanded = app.tool("get_listening_stats", metrics.clone());
+        assert_eq!(expanded, app.command("listening_stats", metrics));
+        assert_eq!(expanded["track_metrics"].as_object().unwrap().len(), 2);
+        assert_eq!(
+            expanded["track_metrics"][library["tracks"][1]["id"].as_str().unwrap()]["total_ms"],
+            2000
+        );
         assert_eq!(
             app.tool("get_listening_stats", json!({"days":7,"limit":1}))["period_days"],
             7
@@ -1083,10 +1090,55 @@ mod tests {
             app.command("listening_history", json!({}))["total_sessions"],
             1
         );
-        assert_eq!(app.tool("clear_listening_history", json!({}))["value"], 1);
+        assert_eq!(
+            app.tool("delete_history_entry", json!({"session_id":"first"}))["value"],
+            true
+        );
         assert_eq!(
             app.command("listening_history", json!({}))["total_sessions"],
             0
+        );
+    }
+
+    #[test]
+    fn personal_profile_and_history_are_shared_by_mcp_and_app_commands() {
+        use crate::application::user_sync::{digest, Store};
+        let app = McpFixture::new();
+        let account = digest(b"personal-account");
+        let track = Track {
+            id: format!("tracks/{account}/{}", digest(b"song")),
+            title: "Shared track".into(),
+            ..Track::default()
+        };
+        let source = format!("drive:{}", track.id);
+        let id = uuid::Uuid::new_v4().to_string();
+        app.db
+            .checkpoint(&id, &source, &track, 1_700_000_000, 1000)
+            .unwrap();
+        app.db.enable(&account, true).unwrap();
+        let status = app.command("personal_sync_status", json!({}));
+        assert_eq!(status, app.tool("get_personal_sync_status", json!({})));
+        assert_eq!(status["account"], account);
+        assert_eq!(status["pending_operations"], 1);
+        assert_eq!(
+            app.command("listening_history", json!({})),
+            app.tool("get_listening_history", json!({}))
+        );
+        assert_eq!(
+            app.tool("delete_history_entry", json!({"session_id":id}))["value"],
+            true
+        );
+        assert_eq!(
+            app.command("listening_history", json!({}))["total_sessions"],
+            0
+        );
+        assert_eq!(
+            app.tool("use_local_personal_profile", json!({}))["enabled"],
+            false
+        );
+        assert_eq!(
+            app.command("listening_history", json!({}))["total_sessions"],
+            1
         );
     }
 
@@ -1109,7 +1161,10 @@ mod tests {
             assert_eq!(schema["additionalProperties"], false, "{name}");
             let read_only = name.starts_with("get_")
                 || name.starts_with("list_")
-                || matches!(name, "is_mobile" | "export_playlist_m3u");
+                || matches!(
+                    name,
+                    "is_mobile" | "export_playlist_m3u" | "preview_personal_sync"
+                );
             let open_world = matches!(
                 name,
                 "check_drive_changes"
@@ -1119,6 +1174,11 @@ mod tests {
                     | "ensure_feoms_drive_folder"
                     | "upload_tracks_to_drive"
                     | "sync_drive"
+                    | "preview_personal_sync"
+                    | "enable_personal_sync"
+                    | "sync_personal_data"
+                    | "backup_personal_data"
+                    | "recover_personal_data"
             );
             assert_eq!(tool["annotations"]["readOnlyHint"], read_only, "{name}");
             assert_eq!(tool["annotations"]["openWorldHint"], open_world, "{name}");
@@ -1174,8 +1234,6 @@ mod tests {
         }
 
         for (name, args) in [
-            ("set_playback_speed", json!({"speed":0.499})),
-            ("set_playback_speed", json!({"speed":2.001})),
             ("set_repeat_mode", json!({"mode":"ALL"})),
             (
                 "set_equalizer",
@@ -1185,15 +1243,9 @@ mod tests {
                 "set_equalizer",
                 json!({"enabled":true,"preset":"custom","bands":vec![12.01; 10]}),
             ),
-            ("set_sleep_timer", json!({"minutes":1441})),
-            ("set_sleep_timer", json!({"minutes":1.5})),
             ("enqueue_tracks", json!({"track_ids":[]})),
             ("enqueue_tracks", json!({"track_ids":[1]})),
             ("move_queue_item", json!({"from":4294967296_u64,"to":0})),
-            (
-                "add_bookmark",
-                json!({"track_id":FIRST,"position_secs":-0.1,"label":"Bad"}),
-            ),
             ("get_listening_stats", json!({"days":3651})),
             ("get_listening_stats", json!({"limit":101})),
         ] {

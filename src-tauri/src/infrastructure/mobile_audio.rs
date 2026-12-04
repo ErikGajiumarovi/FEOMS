@@ -1,8 +1,8 @@
 use super::probe::{audio_track, duration_secs, open_format};
 use crate::application::ports::Audio;
 use crate::domain::{
-    compute_dsp_preamp_db, sanitized_gain_db, sanitized_speed, sanitized_volume, EqualizerSettings,
-    Phase, Playback, EQUALIZER_FREQUENCIES,
+    compute_dsp_preamp_db, sanitized_gain_db, EqualizerSettings, Phase, Playback,
+    EQUALIZER_FREQUENCIES,
 };
 use rodio::{
     cpal::BufferSize, ChannelCount, DeviceSinkBuilder, DeviceSinkError, MixerDeviceSink, Player,
@@ -44,9 +44,6 @@ enum Action {
     },
     Seek(f64),
     SetPaused(bool),
-    SetVolume(f64),
-    SetMuted(bool),
-    SetSpeed(f64),
     SetDsp {
         gain_db: f64,
         equalizer: EqualizerSettings,
@@ -123,9 +120,6 @@ impl Audio for AudioEngine {
     fn play(&mut self, id: &str, path: &Path) -> Result<(), String> {
         self.playback = Playback {
             track_id: Some(id.into()),
-            volume: self.playback.volume,
-            muted: self.playback.muted,
-            speed: self.playback.speed,
             ..Playback::default()
         };
         self.start_worker()?;
@@ -146,12 +140,7 @@ impl Audio for AudioEngine {
 
     fn stop(&mut self) -> Result<(), String> {
         self.request(Action::Stop)?;
-        self.playback = Playback {
-            volume: self.playback.volume,
-            muted: self.playback.muted,
-            speed: self.playback.speed,
-            ..Playback::default()
-        };
+        self.playback = Playback::default();
         Ok(())
     }
 
@@ -165,21 +154,8 @@ impl Audio for AudioEngine {
         self.request(Action::Seek(seconds)).map(drop)
     }
 
-    fn set_volume(&mut self, volume: f64) -> Result<(), String> {
-        self.start_worker()?;
-        self.request(Action::SetVolume(sanitized_volume(volume)))
-            .map(drop)
-    }
-
-    fn set_muted(&mut self, muted: bool) -> Result<(), String> {
-        self.start_worker()?;
-        self.request(Action::SetMuted(muted)).map(drop)
-    }
-
-    fn set_speed(&mut self, speed: f64) -> Result<(), String> {
-        self.start_worker()?;
-        self.request(Action::SetSpeed(sanitized_speed(speed)))
-            .map(drop)
+    fn supports_app_volume(&self) -> bool {
+        false
     }
 
     fn set_audio_dsp(&mut self, gain_db: f64, equalizer: &EqualizerSettings) -> Result<(), String> {
@@ -210,9 +186,6 @@ struct Output {
     active: Option<PlayingTrack>,
     playback: Playback,
     finished: Option<Finished>,
-    volume: f32,
-    muted: bool,
-    speed: f32,
     gain_db: f64,
     equalizer: EqualizerSettings,
 }
@@ -222,29 +195,9 @@ impl Output {
         Self {
             active: None,
             finished: None,
-            volume: playback.volume as f32,
-            muted: playback.muted,
-            speed: playback.speed as f32,
             gain_db: dsp.gain_db,
             equalizer: dsp.equalizer,
             playback,
-        }
-    }
-
-    fn stopped_state(&self) -> Playback {
-        Playback {
-            volume: self.playback.volume,
-            muted: self.muted,
-            speed: self.playback.speed,
-            ..Playback::default()
-        }
-    }
-
-    fn effective_volume(&self) -> f32 {
-        if self.muted {
-            0.0
-        } else {
-            self.volume
         }
     }
 
@@ -274,26 +227,6 @@ impl Output {
                     self.set_paused(paused);
                     Ok(None)
                 }
-                Action::SetVolume(volume) => {
-                    self.volume = volume as f32;
-                    self.playback.volume = volume;
-                    self.apply_volume();
-                    Ok(None)
-                }
-                Action::SetMuted(muted) => {
-                    self.muted = muted;
-                    self.playback.muted = muted;
-                    self.apply_volume();
-                    Ok(None)
-                }
-                Action::SetSpeed(speed) => {
-                    if let Some(active) = &mut self.active {
-                        active.set_speed(speed as f32);
-                    }
-                    self.speed = speed as f32;
-                    self.playback.speed = speed;
-                    Ok(None)
-                }
                 Action::SetDsp { gain_db, equalizer } => {
                     if let Some(active) = &self.active {
                         let mut dsp = active.dsp.lock().unwrap_or_else(|error| error.into_inner());
@@ -306,7 +239,7 @@ impl Output {
                 }
                 Action::Stop => {
                     self.active = None;
-                    self.playback = self.stopped_state();
+                    self.playback = Playback::default();
                     self.finished = None;
                     Ok(None)
                 }
@@ -322,7 +255,7 @@ impl Output {
         self.finished = None;
         self.playback = Playback {
             track_id: Some(id),
-            ..self.stopped_state()
+            ..Playback::default()
         };
         let source = DecodedAudio::open(&path).map_err(|error| self.fail(error))?;
         self.start(path, source, false)
@@ -353,16 +286,9 @@ impl Output {
             gain_db: self.gain_db,
             equalizer: self.equalizer.clone(),
         };
-        let active = PlayingTrack::open(
-            path,
-            source,
-            paused,
-            self.effective_volume(),
-            self.speed,
-            dsp,
-        )
-        .map_err(|error| self.fail(error))?;
-        self.playback.position_secs = active.clock_source_secs;
+        let active =
+            PlayingTrack::open(path, source, paused, dsp).map_err(|error| self.fail(error))?;
+        self.playback.position_secs = active.start_secs;
         self.playback.phase = if paused {
             Phase::Paused
         } else {
@@ -401,22 +327,15 @@ impl Output {
             if self.playback.phase == Phase::Playing && Instant::now() >= deadline {
                 self.finished = self.playback.track_id.take().map(|id| (id, position));
                 self.active = None;
-                self.playback = self.stopped_state();
+                self.playback = Playback::default();
             }
             return;
         }
         if self.playback.phase == Phase::Playing {
-            // Rodio can rescale the unfinished span when a speed change takes effect.
             self.playback.position_secs = self
                 .playback
                 .position_secs
                 .max(active.current_source_secs());
-        }
-    }
-
-    fn apply_volume(&self) {
-        if let Some(active) = &self.active {
-            active.player.set_volume(self.effective_volume());
         }
     }
 
@@ -439,9 +358,7 @@ struct PlayingTrack {
     _sink: MixerDeviceSink,
     events: Receiver<TrackEvent>,
     duration: Option<Duration>,
-    clock_source_secs: f64,
-    clock_player_secs: f64,
-    clock_speed: f64,
+    start_secs: f64,
     dsp: Arc<Mutex<DspParams>>,
     drain_time: Duration,
     draining: Option<(Instant, f64)>,
@@ -457,8 +374,6 @@ impl PlayingTrack {
         path: PathBuf,
         mut source: DecodedAudio,
         paused: bool,
-        volume: f32,
-        speed: f32,
         dsp: DspParams,
     ) -> Result<Self, String> {
         let (report, events) = mpsc::sync_channel(2);
@@ -491,8 +406,6 @@ impl PlayingTrack {
         let duration = source.total_duration();
         let start_secs = source.start_secs;
         let player = Player::connect_new(sink.mixer());
-        player.set_volume(volume);
-        player.set_speed(speed);
         let dsp = Arc::new(Mutex::new(dsp));
         source.dsp_params = Some(Arc::clone(&dsp));
         source.process_packet();
@@ -506,9 +419,7 @@ impl PlayingTrack {
             _sink: sink,
             events,
             duration,
-            clock_source_secs: start_secs,
-            clock_player_secs: 0.0,
-            clock_speed: f64::from(speed),
+            start_secs,
             dsp,
             drain_time,
             draining: None,
@@ -516,36 +427,16 @@ impl PlayingTrack {
     }
 
     fn current_source_secs(&self) -> f64 {
-        self.source_secs_at(self.player.get_pos().as_secs_f64())
-    }
-
-    fn source_secs_at(&self, player_secs: f64) -> f64 {
         source_clock(
-            self.clock_source_secs,
-            self.clock_player_secs,
-            self.clock_speed,
-            player_secs,
+            self.start_secs,
+            self.player.get_pos().as_secs_f64(),
             self.duration,
         )
     }
-
-    fn set_speed(&mut self, speed: f32) {
-        let player_secs = self.player.get_pos().as_secs_f64();
-        self.clock_source_secs = self.source_secs_at(player_secs);
-        self.clock_player_secs = player_secs;
-        self.clock_speed = f64::from(speed);
-        self.player.set_speed(speed);
-    }
 }
 
-fn source_clock(
-    source_anchor: f64,
-    player_anchor: f64,
-    speed: f64,
-    player_secs: f64,
-    duration: Option<Duration>,
-) -> f64 {
-    let position = source_anchor + (player_secs - player_anchor).max(0.0) * speed;
+fn source_clock(start_secs: f64, elapsed: f64, duration: Option<Duration>) -> f64 {
+    let position = start_secs + elapsed;
     duration.map_or(position, |end| position.min(end.as_secs_f64()))
 }
 
@@ -846,15 +737,14 @@ impl Iterator for DecodedAudio {
     }
 }
 
-fn speed_span_samples(rate: SampleRate, channels: ChannelCount) -> usize {
-    // Rodio reconfigures the mixer resampler at span boundaries. Short, frame-aligned
-    // spans also keep its position counter from rescaling time since the track began.
+fn source_span_samples(rate: SampleRate, channels: ChannelCount) -> usize {
+    // Use short, frame-aligned spans for the mixer resampler.
     rate.get().div_ceil(100) as usize * usize::from(channels.get())
 }
 
 impl Source for DecodedAudio {
     fn current_span_len(&self) -> Option<usize> {
-        Some(speed_span_samples(self.sample_rate(), self.channels()))
+        Some(source_span_samples(self.sample_rate(), self.channels()))
     }
 
     fn channels(&self) -> ChannelCount {
@@ -875,26 +765,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn source_clock_anchors_seek_and_multiple_speeds() {
+    fn source_clock_keeps_the_seek_offset_and_stops_at_duration() {
         let duration = Some(Duration::from_secs(30));
-        let seek_position = 12.0;
-        let before_speed_change = source_clock(seek_position, 0.0, 1.0, 5.0, duration);
-        assert_eq!(before_speed_change, 17.0);
-        assert_eq!(
-            source_clock(before_speed_change, 5.0, 2.0, 4.9, duration),
-            17.0
-        );
-        let before_slowdown = source_clock(before_speed_change, 5.0, 2.0, 8.0, duration);
-        assert_eq!(before_slowdown, 23.0);
-        assert_eq!(
-            source_clock(before_slowdown, 8.0, 0.5, 10.0, duration),
-            24.0
-        );
-        assert_eq!(
-            source_clock(before_slowdown, 8.0, 2.0, 20.0, duration),
-            30.0
-        );
-        assert_eq!(source_clock(before_slowdown, 8.0, 2.0, 20.0, None), 47.0);
+        assert_eq!(source_clock(12.0, 5.0, duration), 17.0);
+        assert_eq!(source_clock(12.0, 20.0, duration), 30.0);
+        assert_eq!(source_clock(12.0, 20.0, None), 32.0);
     }
 
     struct ConstantSource;
@@ -909,7 +784,7 @@ mod tests {
 
     impl Source for ConstantSource {
         fn current_span_len(&self) -> Option<usize> {
-            Some(speed_span_samples(self.sample_rate(), self.channels()))
+            Some(source_span_samples(self.sample_rate(), self.channels()))
         }
 
         fn channels(&self) -> ChannelCount {
@@ -926,7 +801,7 @@ mod tests {
     }
 
     #[test]
-    fn rodio_mixer_clock_stays_continuous_and_tracks_live_speed() {
+    fn rodio_mixer_clock_tracks_source_time_and_pause() {
         let source = ConstantSource;
         let (mixer, output) = rodio::mixer::mixer(source.channels(), source.sample_rate());
         let player = Player::connect_new(&mixer);
@@ -940,16 +815,8 @@ mod tests {
             player.get_pos().as_secs_f64()
         };
 
-        let at_normal_speed = pump(1.0);
-        assert!((at_normal_speed - 1.0).abs() < 0.035);
-        player.set_speed(2.0);
-        let at_double_speed = source_clock(at_normal_speed, at_normal_speed, 2.0, pump(1.0), None);
-        assert!((at_double_speed - 3.0).abs() < 0.06, "{at_double_speed}");
-        let player_anchor = player.get_pos().as_secs_f64();
-        player.set_speed(0.5);
-        let at_half_speed = source_clock(at_double_speed, player_anchor, 0.5, pump(2.0), None);
-        assert!((at_half_speed - 4.0).abs() < 0.08, "{at_half_speed}");
-
+        let elapsed = pump(1.0);
+        assert!((elapsed - 1.0).abs() < 0.035);
         player.pause();
         let paused = pump(0.1);
         assert!((pump(0.5) - paused).abs() < 0.015);

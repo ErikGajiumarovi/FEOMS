@@ -16,6 +16,12 @@ struct Credential {
     token: String,
 }
 
+#[derive(Deserialize)]
+struct PersonalStatus {
+    #[serde(default)]
+    personal_scope: bool,
+}
+
 impl DriveAuth for MobileAuth {
     fn status(&self) -> Result<AuthStatus, String> {
         self.bridge().call("status")
@@ -31,5 +37,10 @@ impl DriveAuth for MobileAuth {
     }
     fn invalidate(&self) {
         let _ = self.bridge().call::<serde_json::Value>("invalidate");
+    }
+    fn personal_scope(&self) -> Result<bool, String> {
+        self.bridge()
+            .call::<PersonalStatus>("status")
+            .map(|status| status.personal_scope)
     }
 }
