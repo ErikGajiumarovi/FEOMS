@@ -229,10 +229,15 @@ fn serve(mut stream: TcpStream, handle: &impl Fn(Request) -> Reply) {
         }
     });
     if let Err(error) = result {
-        assert!(matches!(
-            error.kind(),
-            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
-        ));
+        assert!(
+            matches!(
+                error.kind(),
+                io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+            ),
+            "mock HTTP response failed: {error:?}"
+        );
     }
 }
 
@@ -1567,7 +1572,7 @@ fn reconciliation_uses_published_generation_and_counts_rename_removal_and_repair
         .find(|(_, name)| name == "Renamed.mp3")
         .unwrap()
         .0;
-    let expected = hex::encode(sha2::Sha256::digest(b"alpha audio"));
+    let expected = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"alpha audio"));
     assert_eq!(
         drive
             .track_identity(&renamed.root, &track.replace('/', "\\"))
@@ -1895,13 +1900,15 @@ fn upload_retries_reconcile_or_reuse_the_persisted_file_id() {
         assert_eq!(first.failed.len(), 1);
         let pending = cache
             .path()
-            .join(hex::encode(sha2::Sha256::digest(b"upload-user")))
+            .join(hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+                b"upload-user",
+            )))
             .join("pending-uploads.json");
         let entries: Value = serde_json::from_reader(File::open(&pending).unwrap()).unwrap();
         assert_eq!(entries[0]["id"], "track-id");
         assert_eq!(
             entries[0]["local_sha256"],
-            hex::encode(sha2::Sha256::digest(&wav))
+            hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&wav))
         );
 
         cancel.store(false, Ordering::Release);
@@ -1983,7 +1990,7 @@ fn download_assembles_verified_ranges_and_renews_access_between_chunks() {
     let chunk = api::DOWNLOAD_CHUNK_SIZE as usize;
     let mut bytes = vec![0x42; chunk];
     bytes.extend_from_slice(b"final audio bytes");
-    let digest = hex::encode(sha2::Sha256::digest(&bytes));
+    let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
     let ranges = Arc::new(Mutex::new(Vec::new()));
     let requested = ranges.clone();
     let size = bytes.len();
@@ -2018,7 +2025,10 @@ fn download_assembles_verified_ranges_and_renews_access_between_chunks() {
         .unwrap();
     let downloaded = fs::read(synced.root.join(&track)).unwrap();
     assert_eq!(downloaded.len(), size);
-    assert_eq!(hex::encode(sha2::Sha256::digest(downloaded)), digest);
+    assert_eq!(
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(downloaded)),
+        digest
+    );
     assert_eq!(
         drive.track_identity(&synced.root, &track).unwrap().1,
         digest
@@ -2135,7 +2145,7 @@ fn download_resumes_an_interrupted_range_from_the_last_written_byte() {
     let prefix = 64 * 1024 + 17;
     let bytes: Vec<u8> = (0..size).map(|index| (index % 251) as u8).collect();
     let md5 = hex::encode(Md5::digest(&bytes));
-    let sha256 = hex::encode(sha2::Sha256::digest(&bytes));
+    let sha256 = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
     let meta = json!({
         "id":"media", "name":"Music.flac", "mimeType":"audio/flac",
         "size":size.to_string(), "md5Checksum":md5,
@@ -2175,7 +2185,10 @@ fn download_resumes_an_interrupted_range_from_the_last_written_byte() {
         .unwrap();
     let downloaded = fs::read(synced.root.join(&track)).unwrap();
     assert_eq!(hex::encode(Md5::digest(&downloaded)), md5);
-    assert_eq!(hex::encode(sha2::Sha256::digest(&downloaded)), sha256);
+    assert_eq!(
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&downloaded)),
+        sha256
+    );
     assert_eq!(
         drive.track_identity(&synced.root, &track).unwrap().1,
         sha256
