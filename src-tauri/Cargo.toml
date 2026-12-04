@@ -25,7 +25,7 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 rusqlite = { version = "0.40.2", features = ["backup", "bundled", "fallible_uint"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
-md-5 = "0.10"
+md-5 = "0.11"
 sha2 = "0.10"
 hex = "0.4"
 url = "2"
