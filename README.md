@@ -4,6 +4,18 @@ FEOMS is a local-first music player for desktop, Android, and iOS. It syncs orig
 
 ## Install on macOS
 
+### Homebrew
+
+On Apple silicon, install FEOMS and its playback dependencies through the FEOMS tap:
+
+```sh
+brew install --cask erikgajiumarovi/feoms/feoms
+```
+
+Quit FEOMS before updating. Run `brew update` and then `brew upgrade --cask erikgajiumarovi/feoms/feoms` to update the Homebrew installation.
+
+### GitHub Releases
+
 On Apple silicon, install the playback dependencies with `brew install mpv ffmpeg`. Once a stable [GitHub release](https://github.com/ErikGajiumarovi/FEOMS/releases) includes the installer, run:
 
 ```sh
