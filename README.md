@@ -119,6 +119,8 @@ Each installation stores its library and history in `listening.sqlite3` in the a
 
 ## Agent control
 
+[![M8ven Score](https://m8ven.ai/badge/mcp/erikgajiumarovi-feoms-6k89sd?v=163826e32f9297539b0137635351ba29)](https://m8ven.ai/mcp/erikgajiumarovi-feoms-6k89sd?s=readme)
+
 MCP gives an agent access to the live player, cached library, and Google Drive operations.
 
 In FEOMS Settings, choose **Скопировать инструкцию для ИИ-агента** (Copy instructions for an AI agent), then paste the instructions into an agent running on the same device. The desktop instructions include the local helper when installed and a fallback that reads the current connection details from the app's private data directory. The mobile instructions include the current HTTP connection details. Keep FEOMS open while the agent uses it.
