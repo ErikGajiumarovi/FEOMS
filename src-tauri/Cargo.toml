@@ -49,7 +49,7 @@ objc2-media-player = { version = "0.3", default-features = false, features = ["s
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_WindowsProgramming", "Wdk_Storage_FileSystem"] }
+windows-sys = { version = "0.101", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_WindowsProgramming", "Wdk_Storage_FileSystem"] }
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
 dirs = "7"
