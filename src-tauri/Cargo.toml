@@ -53,7 +53,7 @@ windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
 dirs = "7"
-libloading = "0.8"
+libloading = "0.9"
 open = "5"
 
 [target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
